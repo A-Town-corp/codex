@@ -7,7 +7,11 @@ but omits plan progress. Keeping the native item preserves both on one line.
 
 The `atown` remote is `A-Town-corp/codex`. The `origin` remote is OpenAI.
 The Windows launcher follows `.local/codex-cost-current/bin/codex.exe`.
-Previous release verification and rollback details are recorded below.
+The installed version is `0.174.0+local-cost.1`. Its 127 selected footer tests
+passed, with one test flagged by Nextest for leaving a handle open. The
+formatting, all-targets TUI check, Clippy, release build and three launcher
+tests passed. A live terminal rendered the estimate through the packaged CLI
+and through the normal Windows launcher with the saved status line.
 
 The estimate values cumulative thread tokens at the selected model's Standard
 short-context API rate. Cached input is discounted, reasoning tokens are already

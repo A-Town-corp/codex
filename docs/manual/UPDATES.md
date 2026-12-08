@@ -80,6 +80,21 @@ session from being advertised in the CLI. The independently configured
 `codex mcp list` to check that `cua_repl` is disabled and `chrome-devtools`
 is enabled. The desktop app uses its own executable and configuration.
 
+## Installed 0.174.0 workstation package
+
+On 2026-12-08, `codex` and `codex-cost` both reported `codex-cli 0.174.0`.
+The stable junction points to `.local/codex-cost-0.174.0-local-cost.1`.
+The stock standalone installation also reports 0.174.0. The custom package
+records source commit `7c982af5cf6c99fb0070222628d76bccaf546b38` and binary
+SHA-256 `bd889fbbbaa845b34243397fce4484b0951680c635c5bc188ff35045a2898216`
+in `local-cost-build.json`. Its 44 helper and resource files match the verified
+official package. The saved footer rendered `API est ~$0.00` at 225 columns.
+
+The previous working junction is `.local/codex-cost-current.pre-0.174.0`.
+For rollback, rename the active junction to an unused name and rename the
+previous junction to `codex-cost-current`. Verify with `codex --version` and
+open a fresh terminal session to check the footer.
+
 ## Historical 0.169.0 workstation layout and rollback
 
 Installed and verified on 2026-11-17:

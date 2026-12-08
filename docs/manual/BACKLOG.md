@@ -2,8 +2,6 @@
 
 ## Now
 
-- Verify the 0.174.0 release build and switch the workstation launcher.
-
 ## Next
 
 - Implement and exercise the fork build workflow and custom artifact updater
@@ -15,6 +13,9 @@
 
 ## Done
 
+- 2026-12-08: Installed `0.174.0+local-cost.1` and verified the saved footer
+  through the normal launcher. Both launch commands report 0.174.0. The
+  previous version remains available for rollback.
 - 2026-11-17: Added Standard API cost estimates for GPT-6.2 Astra and Sol and
   installed `0.169.0+local-cost.2`. The 117 footer tests, release build, and
   3 launcher tests passed. Both models displayed the footer in isolated PTYs,
