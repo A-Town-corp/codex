@@ -537,7 +537,12 @@ fn native_status_wraps_links_within_the_host_budget() {
         composer.set_collaboration_mode_indicator(mode);
         let (_, rows) = render_status(
             &composer,
-            Rect::new(0, 0, 18, 20),
+            Rect::new(
+                0,
+                0,
+                18,
+                3 + status_height as u16 + u16::from(mode.is_some()),
+            ),
             ComposerRenderOptions {
                 separate_status_line: fullscreen,
                 ..Default::default()
@@ -566,6 +571,25 @@ fn native_status_wraps_links_within_the_host_budget() {
         );
     }
     insta::assert_snapshot!(frames.join("\n---\n"));
+}
+
+#[test]
+fn populated_native_status_line_reflows_when_the_terminal_resizes() {
+    let mut composer = composer();
+    composer.set_status_line(Some("GPT-6.2-Astra high · E:/Rblx · Ready · Context 91% left · weekly 86% left · 34.4K used · 136K in · 272 out · API est ~$0.32".into()));
+    for fullscreen in [false, true] {
+        let options = ComposerRenderOptions {
+            separate_status_line: fullscreen,
+            max_height: Some(20),
+            ..Default::default()
+        };
+        for width in [140, 38, 25, 140] {
+            let height = composer.desired_height_with_options(width, options);
+            let (_, rows) = render_status(&composer, Rect::new(0, 0, width, height), options);
+            assert!(rows.join(" ").ends_with("API est ~$0.32"), "{rows:?}");
+            assert_eq!(rows.len() == 1, width == 140);
+        }
+    }
 }
 
 #[test]

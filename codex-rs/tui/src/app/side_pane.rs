@@ -557,16 +557,17 @@ impl SidePaneLayout {
             area.height.saturating_sub(hint_rows).min(3)
         };
         let available = area.height - composer_height;
-        let footer = FooterLayout::new(
-            Some(composer_height_limit(area.height)),
-            hint_rows,
-            /*priority_hint_rows*/ hint_rows,
-        );
         let status = companion
             .display
             .status_line
             .as_ref()
             .filter(|_| !watch_only);
+        let footer = FooterLayout::new(
+            Some(composer_height_limit(area.height)),
+            status.is_some_and(|line| line.as_native().is_some()),
+            hint_rows,
+            /*priority_hint_rows*/ hint_rows,
+        );
         let wanted_status = status.map_or(0, |status| {
             status.height(footer.status_bounds(area.width, available))
         });

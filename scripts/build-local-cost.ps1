@@ -46,7 +46,7 @@ foreach ($name in $buildEnvironment.Keys) {
 Push-Location -LiteralPath $rustRoot
 try {
     Write-Output 'Checking footer tests and Rust formatting'
-    Invoke-Checked 'just' @('test', '-p', 'codex-tui', '--lib', '-E', 'test(local_token_cost) | test(status_line) | test(status_surface_preview)')
+    Invoke-Checked 'just' @('test', '-p', 'codex-tui', '--lib', '-E', 'test(local_token_cost) | test(status_line) | test(status_surface_preview) | test(status_surface::tests)')
     Invoke-Checked 'cargo' @('fmt', '--all', '--check')
     $launcherSource = Join-Path $PSScriptRoot 'codex_no_daemon_launcher.rs'
     $launcherTests = Join-Path $PSScriptRoot 'codex_no_daemon_launcher_tests.rs'
