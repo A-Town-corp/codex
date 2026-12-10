@@ -2,16 +2,18 @@
 
 This branch ports the native `local-token-cost` footer item to upstream
 `rust-v0.174.0`. It preserves the built-in item picker, task progress,
-layout, and theme. The 0.174.0 external provider snapshot exposes usage
-but omits plan progress. Keeping the native item preserves both on one line.
+and theme. The 0.174.0 external provider snapshot exposes usage
+but omits plan progress. The native footer can display both values.
 
 The `atown` remote is `A-Town-corp/codex`. The `origin` remote is OpenAI.
 The Windows launcher follows `.local/codex-cost-current/bin/codex.exe`.
-The installed version is `0.174.0+local-cost.1`. Its 127 selected footer tests
-passed, with one test flagged by Nextest for leaving a handle open. The
-formatting, all-targets TUI check, Clippy, release build and three launcher
-tests passed. A live terminal rendered the estimate through the packaged CLI
-and through the normal Windows launcher with the saved status line.
+The installed version is `0.174.0+local-cost.2`. When the terminal narrows, the
+native footer can use up to eight rows, including active hints, subject to the
+composer's height budget. Widening the terminal returns fields to a single row
+as soon as they fit. In fullscreen and scrollback, resizing a populated footer
+from 165 to 38 to 25 columns and back retained every field. The last cost field
+was also visible in a 39-column Herdr split. All 153 selected tests passed.
+Nextest flagged an open handle in split_status_lines_reflow_across_focus_switches.
 
 The estimate values cumulative thread tokens at the selected model's Standard
 short-context API rate. Cached input is discounted, reasoning tokens are already
@@ -25,7 +27,7 @@ in `codex-rs/Cargo.lock`. From the repository root:
 
 ```powershell
 just test -p codex-tui --lib -E 'test(local_token_cost)'
-just test -p codex-tui --lib -E 'test(local_token_cost) | test(status_line) | test(status_surface_preview)'
+just test -p codex-tui --lib -E 'test(local_token_cost) | test(status_line) | test(status_surface_preview) | test(status_surface::tests)'
 ```
 
 See [UPDATES.md](UPDATES.md) for update architecture and

@@ -80,10 +80,21 @@ session from being advertised in the CLI. The independently configured
 `codex mcp list` to check that `cua_repl` is disabled and `chrome-devtools`
 is enabled. The desktop app uses its own executable and configuration.
 
-## Installed 0.174.0 workstation package
+## Responsive footer package
+
+The normal Windows launcher uses `.local/codex-cost-0.174.0-local-cost.2`
+through `.local/codex-cost-current`. Its manifest records the build source and
+the SHA-256 of the installed executable. Existing Codex processes keep their
+loaded build. Relaunch the CLI to pick up the new footer.
+
+The previous junction is `.local/codex-cost-current.pre-responsive-footer`.
+To roll back, rename the active junction to an unused name and rename this
+previous junction to `codex-cost-current`.
+
+## Historical 0.174.0 workstation package
 
 On 2026-12-08, `codex` and `codex-cost` both reported `codex-cli 0.174.0`.
-The stable junction points to `.local/codex-cost-0.174.0-local-cost.1`.
+At installation the stable junction pointed to `.local/codex-cost-0.174.0-local-cost.1`.
 The stock standalone installation also reports 0.174.0. The custom package
 records source commit `7c982af5cf6c99fb0070222628d76bccaf546b38` and binary
 SHA-256 `bd889fbbbaa845b34243397fce4484b0951680c635c5bc188ff35045a2898216`
@@ -125,8 +136,8 @@ already running session. To update again, first stage and verify a new versioned
 package, then switch this same junction. No automatic custom updater is installed.
 
 The terminal smoke checks deliberately select a compact footer for the process.
-The saved layout is preserved; if its last items are clipped in a narrow terminal,
-use `/statusline` to put `local-token-cost` earlier or select fewer items.
+For populated-footer coverage, the composer resize test verifies the estimated cost
+after narrowing and widening the terminal in both fullscreen and scrollback modes.
 
 ## Terminal verification
 
