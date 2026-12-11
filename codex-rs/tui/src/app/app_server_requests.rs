@@ -1,5 +1,9 @@
 //! Tracks pending approvals and retains their originating connection until resolution.
 
+#[cfg(windows)]
+#[path = "remaining_quota_dock.rs"]
+mod remaining_quota_dock;
+
 use std::collections::HashMap;
 use std::collections::VecDeque;
 
@@ -122,6 +126,10 @@ impl PendingAppServerRequests {
     ) -> Option<UnsupportedAppServerRequest> {
         let pending = |request_id: &AppServerRequestId| PendingServerRequest {
             request_id: request_id.clone(),
+            #[cfg(windows)]
+            _dock: reply
+                .as_ref()
+                .and_then(|origin| remaining_quota_dock::listen(request, origin)),
             reply: reply.clone(),
         };
         match request {
@@ -581,6 +589,8 @@ struct PendingUserInputRequest {
 
 #[derive(Debug)]
 pub(in crate::app) struct PendingServerRequest {
+    #[cfg(windows)]
+    _dock: Option<tokio_util::task::AbortOnDropHandle<()>>,
     pub(in crate::app) request_id: AppServerRequestId,
     pub(in crate::app) reply: Option<AppServerReplyHandle>,
 }

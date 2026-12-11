@@ -7,7 +7,7 @@ but omits plan progress. The native footer can display both values.
 
 The `atown` remote is `A-Town-corp/codex`. The `origin` remote is OpenAI.
 The Windows launcher follows `.local/codex-cost-current/bin/codex.exe`.
-The installed version is `0.174.0+local-cost.2`. When the terminal narrows, the
+The installed version is `0.174.0+local-cost.3`. When the terminal narrows, the
 native footer can use up to eight rows, including active hints, subject to the
 composer's height budget. Widening the terminal returns fields to a single row
 as soon as they fit. In fullscreen and scrollback, resizing a populated footer
@@ -53,3 +53,18 @@ cached input $0.05, and output $5.00 per million tokens.
 Using the same Standard short-context table on 2026-11-17, the GPT-6.2
 Astra rates are $8.00 input, $0.40 cached input, and $40.00 output per million
 tokens. GPT-6.2 Sol uses $2.00, $0.10, and $10.00 respectively.
+
+## Manual approvals in the Windows dock
+
+The Windows TUI forwards pending human approval requests to the installed Remaining
+Quota dock when its user-level installer has enabled the bridge. The dock uses the
+same single-use reply as the terminal. Command cards offer one-time choices from
+the request. File changes and scoped prompts can be completed in the terminal.
+The local client returns immediately to normal terminal handling when the dock is
+unavailable. The previous package is reachable via
+`~/.local/codex-cost-current.pre-dock-approvals`.
+
+The focused test filter is
+`test(remaining_quota_dock) | test(retained_reply)`. All three tests passed.
+A localhost model fixture opened a real Windows TUI approval for an echo command.
+Choosing **Deny and stop turn** in the dock resolved it in the requesting session.

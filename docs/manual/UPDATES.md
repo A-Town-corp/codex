@@ -82,7 +82,7 @@ is enabled. The desktop app uses its own executable and configuration.
 
 ## Responsive footer package
 
-The normal Windows launcher uses `.local/codex-cost-0.174.0-local-cost.2`
+The normal Windows launcher uses `.local/codex-cost-0.174.0-local-cost.3`
 through `.local/codex-cost-current`. Its manifest records the build source and
 the SHA-256 of the installed executable. Existing Codex processes keep their
 loaded build. Relaunch the CLI to pick up the new footer.
