@@ -1,0 +1,72 @@
+# Local Codex cost status line
+
+This branch ports the native `local-token-cost` footer item to upstream
+`rust-v0.177.3`. It preserves the built-in item picker, task progress,
+and theme. The 0.174.0 external provider snapshot exposes usage
+but omits plan progress. The native footer can display both values.
+
+The `atown` remote is `A-Town-corp/codex`. The `origin` remote is OpenAI.
+The Windows launcher follows `.local/codex-cost-current/bin/codex.exe`.
+The package version for this branch is `0.177.3+local-cost.1`. When the terminal narrows, the
+native footer can use up to eight rows, including active hints, subject to the
+composer's height budget. Widening the terminal returns fields to a single row
+as soon as they fit. In fullscreen and scrollback, resizing a populated footer
+from 165 to 38 to 25 columns and back retained every field. The last cost field
+was also visible in a 39-column Herdr split. On 0.177.3, the focused test run passed all 159 cases. Nextest flagged an
+open handle in `split_status_lines_reflow_across_focus_switches`.
+
+The estimate values cumulative thread tokens at the selected model's Standard
+short-context API rate. Cached input is discounted, reasoning tokens are already
+included in output, and switching models revalues the total. This is an
+API-equivalent estimate, not a subscription bill. Tools, cache writes, Fast mode,
+long-context premiums, and regional premiums are excluded. Unknown models show
+`API est unavailable`.
+
+Use the pinned Rust toolchain in `codex-rs/rust-toolchain.toml` and dependencies
+in `codex-rs/Cargo.lock`. From the repository root:
+
+```powershell
+just test -p codex-tui --lib -E 'test(local_token_cost)'
+just test -p codex-tui --lib -E 'test(local_token_cost) | test(status_line) | test(status_surface_preview) | test(status_surface::tests)'
+```
+
+See [UPDATES.md](UPDATES.md) for update architecture and
+[BACKLOG.md](BACKLOG.md) for current verification status.
+
+The first 0.169.0 source run passed all 7 focused tests. The official release's
+live terminal check fails with `CLI rejected local-token-cost as an invalid
+footer item`, proving the missing feature independently of the source tests.
+The broader footer selection passed all 117 selected tests; 5,932 tests were
+outside that selection.
+`cargo fmt --all --check`, `cargo check --locked -p codex-tui --all-targets`,
+and `cargo clippy --locked -p codex-tui --all-targets -- -D warnings` passed.
+The release build and all 3 native launcher integration tests passed. Live PTY
+checks rendered `API est ~$0.00` in the packaged executable with both an isolated
+profile and the saved account, then through the installed normal launcher.
+These checks sent no model prompt and left saved config unchanged. Nonzero cost
+and model changes are covered by source tests.
+
+Model rates were checked against the
+[official Standard pricing table](https://developers.openai.com/api/docs/pricing)
+on 2026-11-16. Existing rates remain valid; GPT-6.1 Terra adds input $1.00,
+cached input $0.05, and output $5.00 per million tokens.
+Using the same Standard short-context table on 2026-11-17, the GPT-6.2
+Astra rates are $8.00 input, $0.40 cached input, and $40.00 output per million
+tokens. GPT-6.2 Sol uses $2.00, $0.10, and $10.00 respectively.
+
+On 2026-12-12, [GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra) lists Standard short-context rates of $8 input, $0.40 cached input, and $40 output per million tokens.
+
+## Manual approvals in the Windows dock
+
+The Windows TUI forwards pending human approval requests to the installed Remaining
+Quota dock when its user-level installer has enabled the bridge. The dock uses the
+same single-use reply as the terminal. Command cards offer one-time choices from
+the request. File changes and scoped prompts can be completed in the terminal.
+The local client returns immediately to normal terminal handling when the dock is
+unavailable. The previous package is reachable via
+`~/.local/codex-cost-current.pre-dock-approvals`.
+
+The focused test filter is
+`test(remaining_quota_dock) | test(retained_reply)`. All three tests passed.
+A localhost model fixture opened a real Windows TUI approval for an echo command.
+Choosing **Deny and stop turn** in the dock resolved it in the requesting session.

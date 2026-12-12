@@ -19,6 +19,7 @@ struct ComposerRows {
 /// Allocates status and hint rows from the space left by the composer.
 pub(crate) struct FooterLayout {
     cap: u16,
+    hint_cap: u16,
     wanted_hints: u16,
     reserved_hints: u16,
 }
@@ -31,11 +32,22 @@ pub(crate) struct FooterRows {
 impl FooterLayout {
     pub(crate) fn new(
         workspace_height: Option<u16>,
+        native_status: bool,
         wanted_hints: u16,
         priority_hint_rows: u16,
     ) -> Self {
+        // Native metrics can span several rows in a split terminal. The
+        // composer still reserves the input and active hints before wrapping.
+        let hint_cap =
+            workspace_height.map_or(2, |height| (height.saturating_add(2) / 4).clamp(2, 4));
+        let cap = if native_status {
+            workspace_height.map_or(8, |height| height.div_ceil(2).clamp(2, 8))
+        } else {
+            hint_cap
+        };
         Self {
-            cap: workspace_height.map_or(2, |height| (height.saturating_add(2) / 4).clamp(2, 4)),
+            cap,
+            hint_cap,
             wanted_hints,
             reserved_hints: wanted_hints.min(priority_hint_rows),
         }
@@ -52,7 +64,10 @@ impl FooterLayout {
     pub(crate) fn allocate(&self, available: u16, wanted_status: u16) -> FooterRows {
         let limit = self.cap.min(available);
         let reserved_status = wanted_status.min(1).min(self.status_budget(available));
-        let hints = self.wanted_hints.min(limit - reserved_status);
+        // Preserve the hint budget. Only wrapped status content may use the extra rows.
+        let hints = self
+            .wanted_hints
+            .min(self.hint_cap.min(limit) - reserved_status);
         FooterRows {
             status: wanted_status.min(limit - hints),
             hints,
@@ -314,6 +329,9 @@ impl ChatComposer {
             .is_some_and(|footer| footer.cursor_column.is_some());
         let mut footer = FooterLayout::new(
             workspace_height,
+            self.status_line_content()
+                .and_then(StatusLine::as_native)
+                .is_some(),
             self.footer_hint_height(width, options),
             /*priority_hint_rows*/ if find_active { 2 } else { 1 },
         );
