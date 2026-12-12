@@ -13,6 +13,13 @@
 
 ## Done
 
+- 2026-12-12: Installed `0.177.3+local-cost.1` from build source `026ce61f46`.
+  Both launch commands and the official CLI report 0.177.3. All 159 selected
+  tests passed (one open-handle warning), along with formatting, all-target
+  TUI checks, Clippy, and three launcher tests. The installed launcher showed
+  GPT-6.3 Astra and its API estimate in the same terminal row. Denying a
+  synthetic command through the dock resolved it in the requesting session.
+
 - 2026-12-08: Installed `0.174.0+local-cost.1` and verified the saved footer
   through the normal launcher. Both launch commands report 0.174.0. The
   previous version remains available for rollback.

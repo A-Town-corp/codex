@@ -89,6 +89,7 @@ def main() -> int:
             command.extend(["-c", f"mcp_servers.{name}.enabled=false"])
         environment = {"TERM": "xterm-256color"}
         if not args.real_account:
+            command.extend(["--model", "gpt-6.3-astra"])
             smoke_home_manager = tempfile.TemporaryDirectory(prefix="codex-cost-smoke-")
             smoke_home = Path(smoke_home_manager.name)
             smoke_config = (
@@ -201,7 +202,11 @@ def main() -> int:
                 raise AssertionError(
                     "CLI rejected local-token-cost as an invalid footer item"
                 )
-            if "API est ~$0.00" in plain:
+            if any(
+                "API est ~$0.00" in line
+                and (args.real_account or "gpt-6.3-astra" in line.lower())
+                for line in plain.splitlines()
+            ):
                 print(
                     "PASS: live terminal rendered API est ~$0.00; no invalid-item warning"
                 )
