@@ -13,6 +13,12 @@
 
 ## Done
 
+- 2026-12-17: Installed `0.178.0+local-cost.1` from build source `cc14ebcf38`.
+  Both custom launchers and the official CLI reported 0.178.0. All 160 selected
+  TUI tests and three launcher tests passed, with formatting, all-target TUI
+  checks and Clippy. The live terminal rendered the cost footer. At normal
+  desktop privilege, denying the synthetic dock request resolved it in Codex.
+
 - 2026-12-12: Installed `0.177.3+local-cost.1` from build source `026ce61f46`.
   Both launch commands and the official CLI report 0.177.3. All 159 selected
   tests passed (one open-handle warning), along with formatting, all-target
