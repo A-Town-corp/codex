@@ -8,12 +8,14 @@ use std::os::windows::io::RawSocket;
 use std::ptr;
 
 use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::Foundation::SetLastError;
 use windows_sys::Win32::Networking::WinSock::SIO_AF_UNIX_GETPEERPID;
 use windows_sys::Win32::Networking::WinSock::SOCKET_ERROR;
 use windows_sys::Win32::Networking::WinSock::WSAGetLastError;
 use windows_sys::Win32::Networking::WinSock::WSAIoctl;
 use windows_sys::Win32::Security::EqualSid;
 use windows_sys::Win32::Security::GetTokenInformation;
+use windows_sys::Win32::Security::IsTokenRestricted;
 use windows_sys::Win32::Security::TOKEN_ELEVATION;
 use windows_sys::Win32::Security::TOKEN_QUERY;
 use windows_sys::Win32::Security::TOKEN_STATISTICS;
@@ -31,6 +33,7 @@ struct Session {
     logon: (i32, u32),
     desktop_session: u32,
     elevated: bool,
+    restricted: bool,
 }
 
 impl Session {
@@ -71,6 +74,18 @@ impl Session {
                 ));
             }
         }
+        // Zero means either "not restricted" or failure, so clear the error first.
+        // SAFETY: token is held open by the caller.
+        let restricted = unsafe {
+            SetLastError(0);
+            IsTokenRestricted(token) != 0
+        };
+        if !restricted {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(0) {
+                return Err(err);
+            }
+        }
         Ok(Self {
             logon: (
                 stats.AuthenticationId.HighPart,
@@ -78,11 +93,18 @@ impl Session {
             ),
             desktop_session: session,
             elevated: elevation.TokenIsElevated != 0,
+            restricted,
         })
     }
 
     fn validate(self, peer: Self, same_user: bool, policy: PeerPolicy) -> io::Result<()> {
-        if !same_user || self != peer || (self.elevated && matches!(policy, PeerPolicy::Standard)) {
+        // A sandboxed command keeps our user, logon and desktop session, and from a standard
+        // parent also our elevation. It must never drive the daemon that launched it.
+        if !same_user
+            || self != peer
+            || peer.restricted
+            || (self.elevated && matches!(policy, PeerPolicy::Standard))
+        {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "Windows daemon peer outside permitted logon or elevation context",
@@ -159,6 +181,62 @@ pub(super) fn validate_peer(socket: RawSocket, policy: PeerPolicy) -> io::Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::Security::CreateRestrictedToken;
+    use windows_sys::Win32::Security::SID_AND_ATTRIBUTES;
+    use windows_sys::Win32::Security::TOKEN_DUPLICATE;
+
+    /// The unelevated sandbox runs commands under a restricted copy of our own token,
+    /// which keeps the user, logon and desktop session.
+    #[test]
+    fn restricted_copy_of_own_token_is_rejected() -> io::Result<()> {
+        let mut token = ptr::null_mut();
+        let access = TOKEN_QUERY | TOKEN_DUPLICATE;
+        if unsafe { OpenProcessToken(GetCurrentProcess(), access, &mut token) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let _token = unsafe { OwnedHandle::from_raw_handle(token) };
+        let user = crate::windows_security::token_user(token)?;
+        let restricting = SID_AND_ATTRIBUTES {
+            Sid: unsafe { (*(user.as_ptr().cast::<TOKEN_USER>())).User.Sid },
+            Attributes: 0,
+        };
+        let mut sandboxed = ptr::null_mut();
+        if unsafe {
+            CreateRestrictedToken(
+                token,
+                /*flags*/ 0,
+                /*disablesidcount*/ 0,
+                ptr::null(),
+                /*deleteprivilegecount*/ 0,
+                ptr::null(),
+                /*restrictedsidcount*/ 1,
+                &restricting,
+                &mut sandboxed,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let _sandboxed = unsafe { OwnedHandle::from_raw_handle(sandboxed) };
+
+        let here = Session::read(token)?;
+        let peer = Session::read(sandboxed)?;
+        assert!(!here.restricted);
+        assert!(peer.restricted);
+        // Isolate the restriction check from any elevation difference.
+        let peer = Session {
+            elevated: here.elevated,
+            ..peer
+        };
+        assert!(
+            here == Session {
+                restricted: false,
+                ..peer
+            }
+        );
+        assert!(here.validate(peer, true, PeerPolicy::SameSession).is_err());
+        Ok(())
+    }
 
     #[test]
     fn local_peer_policy_isolates_both_directions() {
@@ -167,6 +245,7 @@ mod tests {
                 logon: (0, 7),
                 desktop_session: 1,
                 elevated,
+                restricted: false,
             };
             for policy in [PeerPolicy::Standard, PeerPolicy::SameSession] {
                 assert_eq!(
@@ -174,6 +253,12 @@ mod tests {
                     !elevated || matches!(policy, PeerPolicy::SameSession)
                 );
                 assert!(here.validate(here, false, policy).is_err());
+                let sandboxed = Session {
+                    restricted: true,
+                    ..here
+                };
+                assert!(here.validate(sandboxed, true, policy).is_err());
+                assert!(sandboxed.validate(sandboxed, true, policy).is_err());
                 for other in [
                     Session {
                         elevated: !elevated,

@@ -60,9 +60,15 @@ On 2026-12-12, [GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt
 
 The Windows listener checks the kernel-reported peer before the WebSocket
 handshake. User SID, authentication ID, Windows session ID and elevation must
-match. A missing token or failed identity query closes that connection. Clients
+match, and a peer running under a restricted token is always rejected. That covers
+sandboxed commands, which keep the parent's user, logon and desktop session. A
+missing token or failed identity query closes that connection. Clients
 using implicit daemon discovery still require both processes to be non-elevated.
-This branch does not enable a shared administrator service.
+This branch does not enable a shared administrator service. Before one could be
+enabled it would need separate state in an administrator-owned directory, a peer
+check in every client (including the daemon's own probe and shutdown requests),
+per-client approval ownership, per-thread environment variables and exit after the
+last client.
 
 From `codex-rs`, run `cargo test --locked -p codex-uds -p codex-app-server-transport`.
 The ACL tests invoke Windows PowerShell. If it cannot load `Get-Acl` under pwsh,

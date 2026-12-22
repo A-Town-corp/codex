@@ -4,7 +4,8 @@
 
 - Verify the local control socket with real clients of opposite elevation.
   A Windows socket denial before accept does not exercise the application check.
-  Shared elevated startup and multi-pane memory measurements remain pending.
+  Shared elevated startup is on hold: decide from a benchmark against trimmed MCP
+  settings whether sharing still saves at least 20%.
 
 ## Next
 
@@ -16,6 +17,11 @@
 - Revisit the upstream custom provider if its snapshot gains plan progress.
 
 ## Done
+
+- 2026-12-22: Peer checks now reject restricted (sandboxed) tokens. The policy test
+  failed before the fix and passes after it; another test uses a real restricted
+  copy of the process token. All 13 codex-uds and 163 app-server-transport tests
+  passed, with formatting and strict Clippy for both crates.
 
 - 2026-12-22: Added Windows control socket admission checks. All 12 codex-uds
   tests passed, including a separate matching client process and the identity
