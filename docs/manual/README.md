@@ -56,6 +56,24 @@ tokens. GPT-6.2 Sol uses $2.00, $0.10, and $10.00 respectively.
 
 On 2026-12-12, [GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra) lists Standard short-context rates of $8 input, $0.40 cached input, and $40 output per million tokens.
 
+## Windows control socket isolation
+
+The Windows listener checks the kernel-reported peer before the WebSocket
+handshake. User SID, authentication ID, Windows session ID and elevation must
+match. A missing token or failed identity query closes that connection. Clients
+using implicit daemon discovery still require both processes to be non-elevated.
+This branch does not enable a shared administrator service.
+
+From `codex-rs`, run `cargo test --locked -p codex-uds -p codex-app-server-transport`.
+The ACL tests invoke Windows PowerShell. If it cannot load `Get-Acl` under pwsh,
+use a dedicated test shell and set
+`$env:PSModulePath = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\Modules"`
+for that process.
+
+The policy matrix tests mismatched identities in both directions. The child
+process test checks a live matching connection. A mixed-token test requires
+two Windows tokens and proof the server received the connection before denial.
+
 ## Manual approvals in the Windows dock
 
 The Windows TUI forwards pending human approval requests to the installed Remaining

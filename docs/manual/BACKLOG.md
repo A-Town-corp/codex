@@ -2,6 +2,10 @@
 
 ## Now
 
+- Verify the local control socket with real clients of opposite elevation.
+  A Windows socket denial before accept does not exercise the application check.
+  Shared elevated startup and multi-pane memory measurements remain pending.
+
 ## Next
 
 - Implement and exercise the fork build workflow and custom artifact updater
@@ -12,6 +16,13 @@
 - Revisit the upstream custom provider if its snapshot gains plan progress.
 
 ## Done
+
+- 2026-12-22: Added Windows control socket admission checks. All 12 codex-uds
+  tests passed, including a separate matching client process and the identity
+  policy matrix. All 163 app-server-transport tests passed. Formatting,
+  all-target checks and strict Clippy for the two changed crates passed.
+  Dependency-inclusive Clippy flags the existing large enum in
+  `history/src/lib.rs` (`RolloutItem`).
 
 - 2026-12-22: Built 0.179.0+local-cost.1. All 161 selected TUI tests and
   three launcher tests passed, with formatting, all-target TUI checks and

@@ -63,7 +63,15 @@ impl UnixStream {
     /// process elevated. Call before sending any application data.
     #[cfg(windows)]
     pub fn ensure_non_elevated_peer(&self) -> IoResult<()> {
-        self.inner.ensure_non_elevated_peer()
+        self.inner.validate_peer(windows_peer::PeerPolicy::Standard)
+    }
+
+    /// Reject clients outside this Windows user, logon, desktop session or elevation
+    /// context before accepting any local control RPCs.
+    #[cfg(windows)]
+    pub fn ensure_same_session_client(&self) -> IoResult<()> {
+        self.inner
+            .validate_peer(windows_peer::PeerPolicy::SameSession)
     }
 
     /// Connects to `socket_path`.
@@ -208,10 +216,11 @@ mod platform {
     pub(super) struct Stream(Compat<Async<WindowsUnixStream>>);
 
     impl Stream {
-        pub(super) fn ensure_non_elevated_peer(&self) -> IoResult<()> {
-            crate::windows_peer::ensure_non_elevated_peer(
-                self.0.get_ref().get_ref().as_raw_socket(),
-            )
+        pub(super) fn validate_peer(
+            &self,
+            policy: crate::windows_peer::PeerPolicy,
+        ) -> IoResult<()> {
+            crate::windows_peer::validate_peer(self.0.get_ref().get_ref().as_raw_socket(), policy)
         }
     }
 

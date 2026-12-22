@@ -178,6 +178,12 @@ async fn run_control_socket_acceptor(
             }
         };
 
+        #[cfg(windows)]
+        if let Err(err) = stream.ensure_same_session_client() {
+            warn!("rejecting Windows control socket client: {err}");
+            continue;
+        }
+
         let transport_event_tx = transport_event_tx.clone();
         tokio::spawn(async move {
             let mut shutdown_request = false;

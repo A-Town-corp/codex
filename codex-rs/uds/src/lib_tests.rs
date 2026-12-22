@@ -284,12 +284,48 @@ async fn stream_round_trips_data_between_listener_and_client() {
 
 #[cfg(windows)]
 #[tokio::test]
+async fn control_peer_checked_across_processes() -> std::io::Result<()> {
+    const CHILD_SOCKET: &str = "CODEX_UDS_TEST_PEER_SOCKET";
+    let deadline = std::time::Duration::from_secs(15);
+    if let Some(path) = std::env::var_os(CHILD_SOCKET) {
+        let mut client = UnixStream::connect(path).await?;
+        let mut reply = [0];
+        tokio::time::timeout(deadline, client.read_exact(&mut reply)).await??;
+        assert_eq!(reply, [1]);
+        return Ok(());
+    }
+
+    let temp = tempfile::TempDir::new()?;
+    let path = temp.path().join("socket");
+    let mut listener = UnixListener::bind(&path).await?;
+    let mut child = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "lib_tests::control_peer_checked_across_processes",
+        ])
+        .env(CHILD_SOCKET, &path)
+        .spawn()?;
+    let outcome = tokio::time::timeout(deadline, async {
+        let mut stream = listener.accept().await?;
+        stream.ensure_same_session_client()?;
+        stream.write_all(&[1]).await
+    })
+    .await;
+    let status = child.wait()?;
+    outcome??;
+    assert!(status.success());
+    Ok(())
+}
+
+#[cfg(windows)]
+#[tokio::test]
 async fn implicit_peer_validation_rejects_elevated_listener() {
     let temp = tempfile::TempDir::new().unwrap();
     let path = temp.path().join("socket");
     let mut listener = UnixListener::bind(&path).await.unwrap();
     let client = UnixStream::connect(&path).await.unwrap();
-    let _server = listener.accept().await.unwrap();
+    let server = listener.accept().await.unwrap();
+    server.ensure_same_session_client().unwrap();
     // PowerShell inherits our token and supplies an independent elevation oracle.
     let output = std::process::Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", "([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)"])
