@@ -1,4 +1,5 @@
 //! Standalone tests: compile with `rustc --test` after building the fixture and launcher.
+//! Use the same `--cfg codex_router` as the launcher under test.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -36,6 +37,12 @@ fn stable_custom_target_preserves_quoted_arguments_and_exit_code()
             vec!["--no-daemon", "--", "--no-daemon"],
         ),
     ] {
+        // The router leaves the choice of daemon to Codex.
+        let forwarded = if cfg!(codex_router) {
+            arguments.clone()
+        } else {
+            forwarded
+        };
         let output =
             Command::new(std::env::var_os("CODEX_LAUNCHER_UNDER_TEST").ok_or("launcher missing")?)
                 .env("USERPROFILE", &root)

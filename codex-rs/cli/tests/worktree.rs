@@ -17,6 +17,10 @@ use wiremock::Mock;
 use wiremock::MockServer;
 use wiremock::ResponseTemplate;
 
+#[path = "common/terminal_queries.rs"]
+mod terminal_queries;
+use terminal_queries::TerminalQueries;
+
 fn git(cwd: &Path, args: &[&str]) -> anyhow::Result<String> {
     let output = Command::new("git")
         .current_dir(cwd)
@@ -34,31 +38,6 @@ fn git(cwd: &Path, args: &[&str]) -> anyhow::Result<String> {
         String::from_utf8_lossy(&output.stderr)
     );
     Ok(String::from_utf8(output.stdout)?.trim().to_owned())
-}
-
-// Retain only the unfinished terminal query, never the full output stream.
-#[derive(Default)]
-struct TerminalQueries(Vec<u8>);
-
-impl TerminalQueries {
-    fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
-        let mut replies = Vec::new();
-        for &byte in bytes {
-            self.0.push(byte);
-            if self.0 == b"\x1b[6n" {
-                replies.extend_from_slice(b"\x1b[1;1R");
-                self.0.clear();
-            } else if self.0 == b"\x1b[c" {
-                replies.extend_from_slice(b"\x1b[?1;2c");
-                self.0.clear();
-            } else {
-                while !b"\x1b[6n".starts_with(&self.0) && !b"\x1b[c".starts_with(&self.0) {
-                    self.0.remove(0);
-                }
-            }
-        }
-        replies
-    }
 }
 
 #[test]
@@ -236,6 +215,10 @@ trust_level = "trusted"
             .plan_type("enterprise"),
         codex_config::types::AuthCredentialsStoreMode::File,
     )?;
+    #[cfg(windows)]
+    let elevated = codex_app_server_daemon::is_elevated()?;
+    #[cfg(not(windows))]
+    let elevated = false;
     let program = codex_utils_cargo_bin::cargo_bin("codex")?;
     // Keep cold Rosetta translation outside the timed startup assertions.
     #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
@@ -290,7 +273,8 @@ trust_level = "trusted"
         #[cfg(not(unix))]
         fs::hard_link(&program, &managed)
             .or_else(|_| codex_utils_cargo_bin::copy_executable(&program, &managed))?;
-        fs::create_dir(home.join("app-server-daemon"))?;
+        // The daemon refuses a Windows state directory that is not private.
+        codex_uds::prepare_private_socket_directory(&home.join("app-server-daemon")).await?;
         fs::write(
             home.join("app-server-daemon/settings.json"),
             r#"{"shutdownGraceSeconds":0,"updater":{"autoUpdateEnabled":false}}"#,
@@ -626,17 +610,24 @@ trust_level = "trusted"
         }
         if matches!(startup_result, Ok(Ok(()))) && renamed.is_ok() {
             if !fork && backend == "embedded" {
-                for (input, expected) in [
+                let update = [
                     ("/daemon\r", "Install latest public stable"),
                     ("\r", "Update and exit"),
                     ("\x1b[B\r", "Updating the local background server..."),
-                ] {
+                ];
+                // An administrator terminal cannot update the standard daemon, and says why.
+                let refused = [("/daemon\r", "run this from a non-elevated terminal")];
+                for (input, expected) in if elevated {
+                    refused.as_slice()
+                } else {
+                    update.as_slice()
+                } {
                     session
                         .writer_sender()
                         .send(input.as_bytes().to_vec())
                         .await?;
                     tokio::time::timeout(Duration::from_secs(/*secs*/ 10), async {
-                        while !output.contains(expected) {
+                        while !output.contains(*expected) {
                             let bytes = stdout.recv().await.context("TUI exited before handoff")?;
                             output.push_str(&String::from_utf8_lossy(&bytes));
                         }
@@ -644,6 +635,10 @@ trust_level = "trusted"
                     })
                     .await
                     .with_context(|| format!("waiting for {expected}: {output}"))??;
+                }
+                if elevated {
+                    session.writer_sender().send(b"\x03".to_vec()).await?;
+                    session.writer_sender().send(b"/quit\r".to_vec()).await?;
                 }
             } else {
                 session.writer_sender().send(b"/quit\r".to_vec()).await?;
@@ -661,9 +656,7 @@ trust_level = "trusted"
             }
         })
         .await;
-        let elevated_handoff = cfg!(windows)
-            && output.contains("start the Windows daemon from a non-elevated terminal");
-        assert_eq!(exit, i32::from(elevated_handoff), "{output}");
+        assert_eq!(exit, 0, "{output}");
         assert!(!output.contains("The checkout was kept"), "{output}");
         let metrics = server
             .received_requests()
@@ -680,7 +673,7 @@ trust_level = "trusted"
                 .flat_map(|resource| resource["scopeMetrics"].as_array().into_iter().flatten())
                 .flat_map(|scope| scope["metrics"].as_array().into_iter().flatten())
                 .collect::<Vec<_>>();
-            if backend == "embedded" {
+            if backend == "embedded" && !elevated {
                 let update = exported
                     .iter()
                     .find(|metric| metric["name"] == "codex.daemon.update")
@@ -728,10 +721,6 @@ trust_level = "trusted"
                 ("update_interval_setting", "default"),
                 ("shutdown_grace_setting", "default"),
             ]);
-            #[cfg(windows)]
-            if codex_app_server_daemon::is_elevated()? {
-                expected_tags.insert("daemon_selection_reason", "elevated_windows");
-            }
             if backend == "daemon" {
                 expected_tags.extend([
                     ("auto_update", "disabled"),

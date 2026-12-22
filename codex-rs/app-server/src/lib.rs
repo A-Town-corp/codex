@@ -129,6 +129,7 @@ mod filters;
 mod fs_watch;
 mod fuzzy_file_search;
 mod gateway_oauth_notifications;
+mod idle_exit;
 mod image_url;
 pub mod in_process;
 mod log_write_warning;
@@ -822,6 +823,8 @@ pub async fn run_main_with_transport_options(
             None => error!("{}", warning.summary),
         }
     }
+    let administrator_daemon =
+        managed_daemon && DaemonInstance::current()? == DaemonInstance::Elevated;
     let remote_control_policy = if config
         .config_layer_stack
         .requirements()
@@ -829,7 +832,7 @@ pub async fn run_main_with_transport_options(
         .as_ref()
         .is_some_and(|requirement| !requirement.value)
         // Remote devices must never drive the shared administrator daemon.
-        || (managed_daemon && DaemonInstance::current()? == DaemonInstance::Elevated)
+        || administrator_daemon
     {
         RemoteControlPolicy::DisabledByRequirements
     } else {
@@ -1145,12 +1148,19 @@ pub async fn run_main_with_transport_options(
             let mut snapshot_finished = !managed_daemon;
             let mut clients_disconnected = false;
             let mut shutdown_state = ShutdownState::default();
+            let mut idle_exit = idle_exit::IdleExit::new(administrator_daemon);
             let mut shutdown_signal_future = Box::pin(shutdown_signal());
             let exit_reason = loop {
                 // Sample submissions first: one can publish a running turn before
                 // releasing its permit, and shutdown must observe that new turn.
                 let active_admissions = *active_admissions_rx.borrow_and_update();
                 let running_turn_count = *running_turn_count_rx.borrow_and_update();
+                idle_exit.observe(
+                    connections.is_empty()
+                        && running_turn_count == 0
+                        && active_admissions == 0
+                        && !shutdown_state.requested(),
+                );
                 let ready_to_exit = matches!(
                     shutdown_state.update(running_turn_count, active_admissions, connections.len()),
                     ShutdownAction::Finish
@@ -1193,12 +1203,16 @@ pub async fn run_main_with_transport_options(
                         let running_turn_count = *running_turn_count_rx.borrow();
                         shutdown_state.on_signal(signal, connections.len(), running_turn_count, &processor.turn_admission);
                     }
-                    changed = running_turn_count_rx.changed(), if shutdown_state.requested() => {
+                    () = idle_exit.expired() => {
+                        info!("no client connected and no turn running; stopping the administrator daemon");
+                        shutdown_state.on_signal(ShutdownSignal::Forceable, connections.len(), *running_turn_count_rx.borrow(), &processor.turn_admission);
+                    }
+                    changed = running_turn_count_rx.changed(), if administrator_daemon || shutdown_state.requested() => {
                         if changed.is_err() {
                             warn!("running-turn watcher closed during graceful restart drain");
                         }
                     }
-                    changed = active_admissions_rx.changed(), if shutdown_state.requested() => {
+                    changed = active_admissions_rx.changed(), if administrator_daemon || shutdown_state.requested() => {
                         if changed.is_err() {
                             warn!("turn admission watcher closed during graceful restart drain");
                         }

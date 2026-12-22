@@ -13,6 +13,7 @@ mod diagnostics;
 mod install_lock;
 mod launch;
 pub use launch::restart_with_features;
+pub use launch::restore_elevated_daemon;
 pub use launch::start_with_features;
 pub use launch::start_with_features_classified;
 mod managed_install;
@@ -63,6 +64,11 @@ const START_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 const START_TIMEOUT: Duration = Duration::from_secs(10);
+// Several administrator terminals can open at once on a machine that is short of memory.
+const ELEVATED_START_TIMEOUT: Duration = Duration::from_secs(30);
+// One launch starts the administrator daemon while the others wait here. Leave room for an
+// exiting daemon plus its replacement, then let the terminal run embedded instead.
+const ELEVATED_LAUNCH_LOCK_TIMEOUT: Duration = Duration::from_secs(75);
 // Leave room for the longest graceful stop, forced-exit check, and restart.
 const OPERATION_LOCK_TIMEOUT: Duration =
     Duration::from_secs(MAX_SHUTDOWN_GRACE_SECONDS as u64 + 75);
@@ -487,8 +493,31 @@ impl Daemon {
             .load_settings()
             .await
             .map_err(StartError::at("load_settings"))?;
-        let (status, backend, pid, info) = if let Ok(info) = client::probe(&self.socket_path).await
+        let mut probed = client::probe(&self.socket_path).await;
+        // The administrator daemon exits when idle. If this launch met one that is ending,
+        // wait for it and start its replacement instead of failing.
+        if probed.is_err()
+            && self.instance == DaemonInstance::Elevated
+            && self
+                .running_backend_instance(&settings)
+                .await
+                .map_err(StartError::at("check_running"))?
+                .is_some()
         {
+            probed = match self.wait_until_ready().await {
+                Err(err)
+                    if self
+                        .running_backend_instance(&settings)
+                        .await
+                        .map_err(StartError::at("check_running"))?
+                        .is_some() =>
+                {
+                    return Err(err.into());
+                }
+                waited => waited,
+            };
+        }
+        let (status, backend, pid, info) = if let Ok(info) = probed {
             self.ensure_running_build(&settings)
                 .await
                 .map_err(StartError::at("check_running"))?;
@@ -780,7 +809,11 @@ impl Daemon {
     async fn wait_until_ready(&self) -> Result<client::ProbeInfo> {
         let exited = backend::wait_for_process_exit(&self.pid_file);
         tokio::pin!(exited);
-        let deadline = tokio::time::Instant::now() + START_TIMEOUT;
+        let timeout = match self.instance {
+            DaemonInstance::Standard => START_TIMEOUT,
+            DaemonInstance::Elevated => ELEVATED_START_TIMEOUT,
+        };
+        let deadline = tokio::time::Instant::now() + timeout;
         let (err, exited_before_ready) = loop {
             match client::probe(&self.socket_path).await {
                 Ok(info) => return Ok(info),
@@ -1234,7 +1267,11 @@ impl Daemon {
 
     async fn acquire_operation_lock(&self) -> Result<tokio::fs::File> {
         let operation_lock = self.open_operation_lock_file().await?;
-        let deadline = tokio::time::Instant::now() + OPERATION_LOCK_TIMEOUT;
+        let timeout = match (self.instance, self.caller) {
+            (DaemonInstance::Elevated, Caller::TuiAutoStart) => ELEVATED_LAUNCH_LOCK_TIMEOUT,
+            _ => OPERATION_LOCK_TIMEOUT,
+        };
+        let deadline = tokio::time::Instant::now() + timeout;
         while !try_lock_file(&operation_lock)? {
             if tokio::time::Instant::now() >= deadline {
                 return Err(anyhow!(

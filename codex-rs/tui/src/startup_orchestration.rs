@@ -62,18 +62,6 @@ pub(super) async fn run_main_inner(
             "--add-dir is not supported with --remote. Configure additional workspace roots on the server.",
         ));
     }
-    #[cfg(windows)]
-    let elevated_warning = if explicit_remote_endpoint.is_none()
-        && !cli.no_daemon
-        && codex_app_server_daemon::is_elevated().map_err(std::io::Error::other)?
-    {
-        cli.no_daemon = true;
-        Some(daemon_startup::ELEVATED_LAUNCH_WARNING)
-    } else {
-        None
-    };
-    #[cfg(not(windows))]
-    let elevated_warning: Option<&str> = None;
     let strict_config = cli.strict_config;
     if cli.shared.worktree {
         if explicit_remote_endpoint.is_some() {
@@ -759,8 +747,10 @@ pub(super) async fn run_main_inner(
         daemon_exclusion = Some(daemon_startup::WSL_DRVFS_EXCLUSION);
     }
     let mut managed_daemon = false;
+    let mut elevated_warning = None;
     if auto_start_daemon && daemon_exclusion.is_none() {
-        let output = startup_draft
+        // The daemon crate picks the standard or administrator daemon from this process's token.
+        let (output, warning) = startup_draft
             .run_until(async {
                 // Daemon startup needs no terminal input. Keep the composer visible and
                 // responsive while it checks the running server or prepares an installation.
@@ -770,10 +760,18 @@ pub(super) async fn run_main_inner(
                         .await;
                 daemon_telemetry::record_start(&config, &result).await;
                 match result.map_err(|err| err.error) {
-                    Ok(output) => Ok(Some(output)),
+                    Ok(output) => Ok((Some(output), None)),
                     #[cfg(windows)]
                     Err(err) if err.is::<codex_app_server_daemon::DetachedLaunchRestricted>() => {
-                        Ok(None)
+                        Ok((None, None))
+                    }
+                    #[cfg(windows)]
+                    Err(err)
+                        if codex_app_server_daemon::is_elevated()
+                            .map_err(std::io::Error::other)? =>
+                    {
+                        tracing::warn!("administrator daemon unavailable: {err:#}");
+                        Ok((None, Some(daemon_startup::elevated_fallback_warning(&err))))
                     }
                     Err(err) => Err(std::io::Error::other(format!(
                         "{err:#}\n{}",
@@ -782,6 +780,7 @@ pub(super) async fn run_main_inner(
                 }
             })
             .await??;
+        elevated_warning = warning;
         if let Some(output) = output {
             managed_daemon = output.backend.is_some();
             app_server_target = AppServerTarget::LocalDaemon {
@@ -792,7 +791,11 @@ pub(super) async fn run_main_inner(
             };
         } else {
             app_server_target = AppServerTarget::Embedded;
-            daemon_exclusion = Some("this Windows launcher");
+            daemon_exclusion = Some(if elevated_warning.is_some() {
+                daemon_startup::ELEVATED_DAEMON_EXCLUSION
+            } else {
+                "this Windows launcher"
+            });
         }
     }
     let compatibility_warning = daemon_recovery::check(
@@ -810,18 +813,15 @@ pub(super) async fn run_main_inner(
     if app_server_target.uses_embedded_network_policy() {
         embedded_network_policy.activate(&mut config);
     }
-    let daemon_startup_warning = elevated_warning
-        .map(str::to_string)
-        .or(compatibility_warning)
-        .or_else(|| {
-            daemon_exclusion
+    let daemon_startup_warning = elevated_warning.or(compatibility_warning).or_else(|| {
+        daemon_exclusion
             .filter(|_| auto_start_daemon)
             .map(|reason| {
                 format!(
                     "Running without the shared background server: {reason} requires embedded mode."
                 )
             })
-        });
+    });
     #[cfg(target_os = "macos")]
     let local_runtime_paths = local_runtime_paths.with_allowed_symlinked_codex_home(
         codex_config::allowed_symlinked_codex_home(&config.config_layer_stack, &config.codex_home),
@@ -890,7 +890,7 @@ pub(super) async fn run_main_inner(
         (AppServerTarget::Remote { .. }, _) => "explicit_remote",
         (AppServerTarget::Cloud, _) => "cloud",
         _ if cli.agents_overview => "agents",
-        _ if elevated_warning.is_some() => "elevated_windows",
+        (_, Some(daemon_startup::ELEVATED_DAEMON_EXCLUSION)) => "elevated_windows",
         (_, Some("--no-daemon")) => "explicit_no_daemon",
         (_, Some(_)) => "incompatible_option",
         _ if auto_start_daemon => "auto_start",
@@ -947,7 +947,7 @@ pub(super) async fn run_main_inner(
         );
         if app_server_mode == "in_process" {
             let reason = match daemon_exclusion {
-                _ if elevated_warning.is_some() => "windows_elevated",
+                Some(daemon_startup::ELEVATED_DAEMON_EXCLUSION) => "windows_elevated",
                 Some("--no-daemon") => "explicit_no_daemon",
                 Some("--profile") => "profile",
                 Some(

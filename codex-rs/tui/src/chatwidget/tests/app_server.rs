@@ -1485,6 +1485,7 @@ async fn startup_config_warning_is_not_repeated_by_thread() {
                     version: Some("v0.153.0".into()),
                     is_local_daemon: true,
                     is_managed_daemon: managed_daemon,
+                    is_elevated_daemon: false,
                 });
         }
         let message = "Codex is ignoring 1 unrecognized configuration setting. Check for typos or deprecated settings.";

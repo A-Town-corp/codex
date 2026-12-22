@@ -8,7 +8,9 @@ use crate::ensure_supported_platform;
 use crate::telemetry::StartError;
 use anyhow::Result;
 use anyhow::ensure;
+use codex_app_server_transport::DaemonInstance;
 use std::collections::BTreeMap;
+use std::path::Path;
 
 /// Start a missing daemon with these features, preserving other saved overrides,
 /// or leave a running daemon unchanged.
@@ -26,6 +28,29 @@ pub async fn start_with_features_classified(
     features: &BTreeMap<String, bool>,
 ) -> Result<LifecycleOutput, StartError> {
     start_with_saved_features(features, Caller::TuiAutoStart).await
+}
+
+/// Replaces the administrator daemon behind `socket_path` if it crashed or exited when idle,
+/// and checks that a running one is this build. Returns whether there is a daemon to connect to.
+/// Does nothing for other sockets, or after an explicit stop, which removes the PID record.
+pub async fn restore_elevated_daemon(socket_path: &Path) -> Result<bool> {
+    if DaemonInstance::current()? != DaemonInstance::Elevated {
+        return Ok(false);
+    }
+    let mut daemon = Daemon::from_environment()?;
+    if daemon.socket_path != socket_path {
+        return Ok(false);
+    }
+    daemon.caller = Caller::TuiAutoStart;
+    let _operation_lock = daemon.acquire_operation_lock().await?;
+    if !tokio::fs::try_exists(&daemon.pid_file).await? {
+        return Ok(false);
+    }
+    let features = daemon.load_settings().await?.feature_overrides;
+    Box::pin(daemon.start(&features))
+        .await
+        .map_err(|err| err.error)?;
+    Ok(true)
 }
 
 async fn start_with_saved_features(

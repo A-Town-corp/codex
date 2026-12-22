@@ -13,6 +13,8 @@ pub(crate) struct RemoteConnectionStatus {
     pub(crate) version: Option<String>,
     pub(crate) is_local_daemon: bool,
     pub(crate) is_managed_daemon: bool,
+    /// The Windows administrator daemon, which serves only administrator terminals.
+    pub(crate) is_elevated_daemon: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,7 +49,23 @@ pub(crate) fn remote_connection_status_value(
         version,
         is_local_daemon: matches!(app_server_target, AppServerTarget::LocalDaemon { .. }),
         is_managed_daemon: false,
+        is_elevated_daemon: is_elevated_daemon(app_server_target),
     })
+}
+
+/// Reads the daemon from the socket's administrator-only location, not from its name.
+fn is_elevated_daemon(app_server_target: &AppServerTarget) -> bool {
+    #[cfg(windows)]
+    if let AppServerTarget::LocalDaemon {
+        endpoint: RemoteAppServerEndpoint::UnixSocket { socket_path },
+        ..
+    } = app_server_target
+    {
+        return codex_uds::is_elevated_state_path(socket_path.as_path()).unwrap_or(false);
+    }
+    #[cfg(not(windows))]
+    let _ = app_server_target;
+    false
 }
 
 pub(crate) fn server_version_notice(client: &str, server: Option<&str>) -> Option<String> {
@@ -198,6 +216,7 @@ mod tests {
                 version: Some("v1.2.3".to_string()),
                 is_local_daemon: false,
                 is_managed_daemon: false,
+                is_elevated_daemon: false,
             })
         );
 
@@ -215,6 +234,7 @@ mod tests {
                 version: None,
                 is_local_daemon: true,
                 is_managed_daemon: false,
+                is_elevated_daemon: false,
             })
         );
         let remote_socket_target = AppServerTarget::Remote {
@@ -229,6 +249,7 @@ mod tests {
                 version: Some("v1.2.3".to_string()),
                 is_local_daemon: false,
                 is_managed_daemon: false,
+                is_elevated_daemon: false,
             })
         );
         Ok(())

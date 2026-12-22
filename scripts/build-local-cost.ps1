@@ -24,6 +24,15 @@ function Invoke-Checked {
     }
 }
 
+# The router is the normal launcher. The no-daemon launcher is kept for rollback.
+$routerLauncher = Join-Path $releaseDirectory 'codex-launcher.exe'
+$noDaemonLauncher = Join-Path $releaseDirectory 'codex-no-daemon-launcher.exe'
+$checkRouterCfg = @('--check-cfg', 'cfg(codex_router, test)')
+$launchers = @(
+    @{ Path = $routerLauncher; Arguments = $checkRouterCfg + @('--cfg', 'codex_router') },
+    @{ Path = $noDaemonLauncher; Arguments = $checkRouterCfg }
+)
+
 # Keep release assertions/behavior while bounding compiler and linker RAM use.
 # These override optimization settings only, never sandbox or permission settings.
 $buildEnvironment = @{
@@ -35,7 +44,7 @@ $buildEnvironment = @{
     CARGO_PROFILE_RELEASE_DEBUG = '0'
     CODEX_LAUNCHER_TEST_ROOT = (Join-Path $TargetDirectory 'local-cost-launcher-tests')
     CODEX_LAUNCHER_TEST_FIXTURE = (Join-Path $releaseDirectory 'codex-launcher-fixture.exe')
-    CODEX_LAUNCHER_UNDER_TEST = (Join-Path $releaseDirectory 'codex-launcher.exe')
+    CODEX_LAUNCHER_UNDER_TEST = $routerLauncher
 }
 $previousEnvironment = @{}
 foreach ($name in $buildEnvironment.Keys) {
@@ -59,15 +68,19 @@ try {
 
     Write-Output 'Building the release CLI and native launcher'
     Invoke-Checked 'cargo' @('build', '--locked', '--release', '-p', 'codex-cli', '--bin', 'codex')
-    Invoke-Checked 'rustc' @('--edition', '2024', '-D', 'warnings', '-C', 'opt-level=2', $launcherSource, '-o', $env:CODEX_LAUNCHER_UNDER_TEST)
     Invoke-Checked 'rustc' @('--edition', '2024', '-D', 'warnings', $launcherFixture, '-o', $env:CODEX_LAUNCHER_TEST_FIXTURE)
     $testBinary = Join-Path $releaseDirectory 'codex-launcher-tests.exe'
-    Invoke-Checked 'rustc' @('--edition', '2024', '-D', 'warnings', '--test', $launcherTests, '-o', $testBinary)
-    Invoke-Checked $testBinary @()
+    foreach ($launcher in $launchers) {
+        $env:CODEX_LAUNCHER_UNDER_TEST = $launcher.Path
+        Invoke-Checked 'rustc' (@('--edition', '2024', '-D', 'warnings', '-C', 'opt-level=2') + $launcher.Arguments + @($launcherSource, '-o', $launcher.Path))
+        Invoke-Checked 'rustc' (@('--edition', '2024', '-D', 'warnings') + $launcher.Arguments + @('--test', $launcherTests, '-o', $testBinary))
+        Invoke-Checked $testBinary @()
+    }
     $cliBinary = Join-Path $releaseDirectory 'codex.exe'
     Invoke-Checked $cliBinary @('--version')
     Write-Output "Release CLI: $cliBinary"
-    Write-Output "Native launcher: $env:CODEX_LAUNCHER_UNDER_TEST"
+    Write-Output "Native launcher: $routerLauncher"
+    Write-Output "Rollback launcher: $noDaemonLauncher"
 } finally {
     Pop-Location
     foreach ($name in $previousEnvironment.Keys) {

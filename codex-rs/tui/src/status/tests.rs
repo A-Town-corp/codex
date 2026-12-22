@@ -1628,17 +1628,28 @@ async fn status_snapshot_uses_default_reasoning_when_config_empty() {
             None,
             "status_snapshot_uses_default_reasoning_when_config_empty",
         ),
-        (Some(false), "status_snapshot_remote_server"),
-        (Some(true), "status_snapshot_local_background_server"),
+        (Some((false, false)), "status_snapshot_remote_server"),
+        (
+            Some((true, false)),
+            "status_snapshot_local_background_server",
+        ),
+        (
+            Some((true, true)),
+            "status_snapshot_administrator_background_server",
+        ),
     ]
-    .map(|(is_local_daemon, snapshot)| {
-        let remote_connection = is_local_daemon.map(|is_local_daemon| RemoteConnectionStatus {
-            address: "unix:///tmp/codex-home/app-server-control/app-server-control.sock"
-                .to_string(),
-            version: Some("v0.133.0".to_string()),
-            is_local_daemon,
-            is_managed_daemon: is_local_daemon,
-        });
+    .map(|(daemon, snapshot)| {
+        let remote_connection =
+            daemon.map(
+                |(is_local_daemon, is_elevated_daemon)| RemoteConnectionStatus {
+                    address: "unix:///tmp/codex-home/app-server-control/app-server-control.sock"
+                        .to_string(),
+                    version: Some("v0.133.0".to_string()),
+                    is_local_daemon,
+                    is_managed_daemon: is_local_daemon,
+                    is_elevated_daemon,
+                },
+            );
         (remote_connection, snapshot)
     });
     for (remote_connection, snapshot) in connections.into_iter().chain([

@@ -78,6 +78,7 @@ records, logs, settings and recovery file. There is no fallback from one to the 
 | Directory access | current user | Administrators (owner) and SYSTEM |
 | Executable | installed daemon package | the running `codex.exe`, in place |
 | Updater, bootstrap, remote control | yes | refused |
+| Lifetime | resident | exits 30 seconds after its last client leaves and no turn runs |
 
 An existing elevated directory with another owner, DACL or a reparse point is refused,
 never repaired. `start` and `version` refuse an elevated server that the daemon commands
@@ -85,14 +86,32 @@ do not manage or whose executable contents differ; use `restart` to replace the 
 Default `--remote unix://`, `app-server proxy`, archive and queue commands never select
 the elevated daemon. Its directory is not removed on stop.
 
-Plain `codex` in an elevated terminal still runs embedded. Attaching it needs the
-startup router, per-client approval ownership and per-thread environment variables.
+Plain `codex` attaches to the daemon that matches its own token and starts it if needed.
+The first of several simultaneous launches starts the administrator daemon. The others
+wait for it, at most 75 seconds for the lock and 30 for readiness. If that daemon cannot
+be used, for example because another build is running, the terminal runs embedded and
+shows a warning. It never tries the standard daemon. `/status` shows `Administrator
+background server` or `Local background server`.
+
+Open terminals replace an administrator daemon that crashed. After an explicit `daemon
+stop` they stay disconnected until something starts it again. A turn that waits for an
+approval counts as running, so it keeps the daemon alive without a terminal.
+
+`scripts/build-local-cost.ps1` builds two launchers from one source: `codex-launcher.exe`
+leaves the daemon choice to Codex, and `codex-no-daemon-launcher.exe` always adds
+`--no-daemon`. To roll back, install the second one, or pass `--no-daemon` for one session.
+
+Do not install the first launcher yet. Sharing still needs per-client approval ownership
+and per-thread environment variables.
 
 Build with `cargo build --locked -p codex-cli --bin codex`, then from an elevated
 terminal use `codex app-server daemon start`, `version` and `stop`. `cargo test` runs
 children in a job that blocks detached daemons, so run the built
 `app_server_daemon_windows` test executable directly from `codex-rs/cli` with
 `CARGO_BIN_EXE_codex` set. Run it elevated and non-elevated: each covers one instance.
+Its elevated terminal tests also need `cargo build --locked -p codex-rmcp-client --bin
+test_stdio_server` and `CARGO_BIN_EXE_test_stdio_server`. Run the `daemon_startup` and
+`worktree` test executables the same way when elevated.
 Other suites need `RUST_MIN_STACK=8388608`, as in the `justfile`.
 
 ## Control socket tests

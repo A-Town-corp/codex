@@ -108,7 +108,7 @@ async fn warning_notice_keeps_details_in_transcript_and_preserves_draft() -> Res
 }
 
 #[tokio::test]
-async fn elevated_launch_warning_appears_in_warning_center() -> Result<()> {
+async fn elevated_fallback_warning_appears_in_warning_center() -> Result<()> {
     let mut app = crate::app::test_support::make_test_app().await;
     let mut tui = crate::tui::test_support::make_test_tui()?;
     tui.set_owned_screen(/*owned*/ true)?;
@@ -116,12 +116,14 @@ async fn elevated_launch_warning_appears_in_warning_center() -> Result<()> {
     app.insert_history_cell(
         &mut tui,
         Box::new(history_cell::StartupWarningsCell::new(vec![
-            crate::daemon_startup::ELEVATED_LAUNCH_WARNING.into(),
+            crate::daemon_startup::elevated_fallback_warning(&anyhow::anyhow!(
+                "the administrator daemon is running a different Codex build\n\nserver log"
+            )),
         ])),
     );
     app.open_warnings();
     app.render_owned_transcript(&mut tui, size)?;
-    insta::assert_snapshot!("elevated_launch_warning_center", screen(&tui));
+    insta::assert_snapshot!("elevated_fallback_warning_center", screen(&tui));
     tui.set_owned_screen(/*owned*/ false)?;
     Ok(())
 }

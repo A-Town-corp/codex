@@ -80,6 +80,8 @@ pub(super) async fn reconnect(
     for delay in [0, 1, 2, 4].into_iter().chain(std::iter::repeat(/*elt*/ 8)) {
         let attempt = async {
             tokio::time::sleep(Duration::from_secs(delay)).await;
+            stage = "restoring the administrator background server";
+            crate::app_server_connection::restore_elevated_daemon(&target).await?;
             stage = "connecting to the server";
             let client = target.connect_session(&config).await?;
             let mut session = AppServerSession::new(backend_id, client, mode)

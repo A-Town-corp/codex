@@ -61,6 +61,7 @@ async fn diff_profile_requires_a_matching_local_daemon_workspace() {
         version: None,
         is_local_daemon: true,
         is_managed_daemon: false,
+        is_elevated_daemon: false,
     });
     chat.thread_settings_confirmed = false;
     assert_eq!(chat.diff_permission_profile(), None);

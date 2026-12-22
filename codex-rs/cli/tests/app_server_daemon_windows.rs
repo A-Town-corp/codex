@@ -18,12 +18,22 @@ use pretty_assertions::assert_eq;
 use serde_json::Value;
 use sha2::Digest;
 use sha2::Sha256;
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::PoisonError;
 use std::time::Duration;
+use wiremock::Mock;
+use wiremock::MockServer;
+use wiremock::ResponseTemplate;
+
+#[path = "common/terminal_queries.rs"]
+mod terminal_queries;
 
 #[test]
 fn winget_package_starts_and_reselects_daemon() -> Result<()> {
@@ -294,4 +304,362 @@ async fn elevated_daemon_serves_only_its_own_build_from_administrator_state() ->
     unmanaged.wait()?;
     refused??;
     Ok(())
+}
+
+/// A real Codex TUI in its own pseudoterminal, started the way an administrator types `codex`.
+struct Terminal {
+    session: codex_utils_pty::ProcessHandle,
+    output: Arc<Mutex<String>>,
+}
+
+impl Terminal {
+    async fn open(state: &ElevatedState, cwd: &Path, args: &[&str]) -> Result<Self> {
+        let mut env: HashMap<String, String> = std::env::vars().collect();
+        for key in [
+            "CODEX_EXEC_SERVER_URL",
+            "CODEX_ACCESS_TOKEN",
+            "CODEX_API_KEY",
+            "OPENAI_API_KEY",
+        ] {
+            env.remove(key);
+        }
+        env.extend(
+            [
+                ("CODEX_HOME", state.home.to_string_lossy().as_ref()),
+                ("CODEX_SQLITE_HOME", state.home.to_string_lossy().as_ref()),
+                ("NO_PROXY", "127.0.0.1,localhost"),
+                ("TERM", "xterm-256color"),
+            ]
+            .map(|(key, value)| (key.to_string(), value.to_string())),
+        );
+        let spawned = codex_utils_pty::spawn_pty_process(
+            state.codex.as_os_str(),
+            &["--no-alt-screen"]
+                .iter()
+                .chain(args)
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            cwd,
+            &env,
+            /*arg0*/ &None,
+            codex_utils_pty::TerminalSize {
+                rows: 40,
+                cols: 120,
+            },
+            codex_utils_pty::ChildFds::Inherited(&[]),
+        )
+        .await?;
+        let output = Arc::new(Mutex::new(String::new()));
+        let writer = spawned.session.writer_sender();
+        let mut stdout = spawned.stdout_rx;
+        // Drain continuously, so an idle test step never blocks the TUI.
+        tokio::spawn({
+            let output = Arc::clone(&output);
+            async move {
+                let mut queries = terminal_queries::TerminalQueries::default();
+                while let Some(bytes) = stdout.recv().await {
+                    output
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push_str(&String::from_utf8_lossy(&bytes));
+                    let replies = queries.feed(&bytes);
+                    if !replies.is_empty() && writer.send(replies).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(Self {
+            session: spawned.session,
+            output,
+        })
+    }
+
+    fn output(&self) -> String {
+        self.output
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    async fn enter(&self, text: &str) -> Result<()> {
+        // A key that arrives with the text counts as a pasted newline.
+        for input in [text, "\r"] {
+            self.session
+                .writer_sender()
+                .send(input.as_bytes().to_vec())
+                .await?;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        Ok(())
+    }
+
+    async fn quit(&self) -> Result<()> {
+        self.enter("/quit").await?;
+        eventually("the TUI to exit", Duration::from_secs(30), async || {
+            Ok(self.session.has_exited().then_some(()))
+        })
+        .await
+        .with_context(|| self.output())
+    }
+}
+
+async fn eventually<T>(
+    what: &str,
+    limit: Duration,
+    mut check: impl AsyncFnMut() -> Result<Option<T>>,
+) -> Result<T> {
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        if let Some(value) = check().await? {
+            return Ok(value);
+        }
+        ensure!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// The parent of every live process that runs `executable`.
+fn parents_of(executable: &Path) -> Result<Vec<u32>> {
+    let output = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command"])
+        .arg("Get-CimInstance Win32_Process | Where-Object ExecutablePath -eq $env:WORKER | ForEach-Object ParentProcessId")
+        .env("WORKER", executable)
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout)?
+        .split_whitespace()
+        .map(|pid| Ok(pid.parse()?))
+        .collect()
+}
+
+/// Whether the model received a turn containing `prompt`.
+async fn model_saw(server: &MockServer, prompt: &str) -> Result<Option<()>> {
+    let requests = server.received_requests().await.context("requests")?;
+    Ok(requests
+        .iter()
+        .any(|request| String::from_utf8_lossy(&request.body).contains(prompt))
+        .then_some(()))
+}
+
+/// A Codex home with a mock model and one shareable MCP server, for real elevated terminals.
+struct SharedHome {
+    // Stops the daemon and removes its state before the directories below go away.
+    state: ElevatedState,
+    project: PathBuf,
+    worker: PathBuf,
+    server: MockServer,
+    _temp: tempfile::TempDir,
+}
+
+impl SharedHome {
+    async fn new() -> Result<Self> {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().join("home");
+        let project = temp.path().join("project");
+        std::fs::create_dir(&home)?;
+        std::fs::create_dir(&project)?;
+        // A private copy identifies this test's workers among other running fixtures.
+        let worker = std::path::absolute(temp.path().join("shared-worker.exe"))?;
+        copy_executable(
+            &codex_utils_cargo_bin::cargo_bin("test_stdio_server")?,
+            &worker,
+        )?;
+        let server = MockServer::start().await;
+        Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v1/responses"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(
+                        app_test_support::create_final_assistant_message_sse_response("done")?,
+                    ),
+            )
+            .mount(&server)
+            .await;
+        app_test_support::MockResponsesConfig::new(&server.uri())
+            .with_root_config("check_for_update_on_startup = false")
+            .with_extra_config(&format!(
+                "[mcp_servers.shared]\ncommand = {worker}\nenabled_tools = [\"echo\"]\n\
+                 [mcp_servers.shared.env]\nMCP_TEST_DYNAMIC_SERVER_METADATA = \"1\"\n\
+                 [projects.{project}]\ntrust_level = \"trusted\"\n",
+                worker = toml::Value::String(worker.to_string_lossy().into_owned()),
+                project = serde_json::to_string(&project)?,
+            ))
+            .write(&home)?;
+        let root = codex_app_server::daemon_state_root(&home)?;
+        let state = ElevatedState {
+            codex: codex_utils_cargo_bin::cargo_bin("codex")?.canonicalize()?,
+            home,
+            root,
+        };
+        Ok(Self {
+            state,
+            project,
+            worker,
+            server,
+            _temp: temp,
+        })
+    }
+
+    fn daemon_pid(&self) -> Option<u32> {
+        let record = std::fs::read(self.state.root.join("app-server-daemon/daemon.pid")).ok()?;
+        let record: Value = serde_json::from_slice(&record).ok()?;
+        record["pid"].as_u64()?.try_into().ok()
+    }
+
+    async fn open(&self, args: &[&str]) -> Result<Terminal> {
+        Terminal::open(&self.state, &self.project, args).await
+    }
+
+    /// Waits until the model received a turn containing `prompt`.
+    async fn served(&self, terminal: &Terminal, prompt: &str) -> Result<()> {
+        eventually(prompt, LIMIT, async || {
+            model_saw(&self.server, prompt).await
+        })
+        .await
+        .with_context(|| terminal.output())
+    }
+}
+
+const LIMIT: Duration = Duration::from_secs(120);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn elevated_terminals_share_one_daemon_and_worker_until_the_last_one_exits() -> Result<()> {
+    if !codex_app_server_daemon::is_elevated()? {
+        eprintln!("requires an elevated Windows runner");
+        return Ok(());
+    }
+    let home = SharedHome::new().await?;
+
+    // Both launch at once with no daemon running: one starts it and the other waits.
+    let (first, second) =
+        tokio::try_join!(home.open(&["first-prompt"]), home.open(&["second-prompt"]),)?;
+    for (terminal, prompt) in [(&first, "first-prompt"), (&second, "second-prompt")] {
+        home.served(terminal, prompt).await?;
+    }
+    let pid = home
+        .daemon_pid()
+        .with_context(|| format!("no daemon was started: {}", first.output()))?;
+    assert_eq!(
+        parents_of(&home.worker)?,
+        vec![pid],
+        "expected one shared worker"
+    );
+    first.enter("/status").await?;
+    eventually("the daemon name in /status", LIMIT, async || {
+        let named = first.output().contains("Administrator background server");
+        Ok(named.then_some(()))
+    })
+    .await
+    .with_context(|| first.output())?;
+    first.session.writer_sender().send(b"\x03".to_vec()).await?;
+
+    // A crash leaves a stale record. Both terminals recover onto one replacement.
+    let killed = Command::new("taskkill.exe")
+        .args(["/F", "/PID", &pid.to_string()])
+        .output()?;
+    ensure!(killed.status.success(), "failed to stop the test daemon");
+    let replacement = eventually("a replacement daemon", LIMIT, async || {
+        Ok(home.daemon_pid().filter(|current| *current != pid))
+    })
+    .await
+    .with_context(|| first.output())?;
+    for (terminal, prompt) in [(&first, "third-prompt"), (&second, "fourth-prompt")] {
+        eventually(prompt, LIMIT, async || {
+            terminal.enter(prompt).await?;
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            model_saw(&home.server, prompt).await
+        })
+        .await
+        .with_context(|| terminal.output())?;
+    }
+    assert_eq!(home.daemon_pid(), Some(replacement));
+    assert_eq!(parents_of(&home.worker)?, vec![replacement]);
+
+    // The daemon outlives a closed terminal and serves the ones that resume or fork its session.
+    first.quit().await?;
+    for (action, prompt) in [("resume", "fifth-prompt"), ("fork", "sixth-prompt")] {
+        let terminal = home.open(&[action, "--last", prompt]).await?;
+        home.served(&terminal, prompt).await?;
+        assert_eq!(home.daemon_pid(), Some(replacement), "{action}");
+        assert_eq!(parents_of(&home.worker)?, vec![replacement], "{action}");
+        terminal.quit().await?;
+    }
+
+    // It ends with the last terminal, and takes its worker with it.
+    assert_eq!(
+        home.state.succeed(&home.state.codex, "version")?["status"],
+        "running"
+    );
+    second.quit().await?;
+    // Probing the daemon would count as use, so look at the process itself.
+    eventually("the idle daemon to exit", LIMIT, async || {
+        let found = Command::new("tasklist.exe")
+            .args(["/NH", "/FI", &format!("PID eq {replacement}")])
+            .output()?;
+        ensure!(found.status.success(), "tasklist failed");
+        let running = String::from_utf8_lossy(&found.stdout).contains(&replacement.to_string());
+        Ok((!running).then_some(()))
+    })
+    .await?;
+    eventually("the worker to exit", Duration::from_secs(10), async || {
+        Ok(parents_of(&home.worker)?.is_empty().then_some(()))
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn elevated_terminal_runs_embedded_with_a_warning_beside_another_build() -> Result<()> {
+    if !codex_app_server_daemon::is_elevated()? {
+        eprintln!("requires an elevated Windows runner");
+        return Ok(());
+    }
+    let home = SharedHome::new().await?;
+    let other = home.project.join("codex.exe");
+    copy_executable(&home.state.codex, &other)?;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&other)?
+        .write_all(b"another build")?;
+    home.state.succeed(&other, "start")?;
+    let pid = home.daemon_pid().context("no daemon record")?;
+
+    let terminal = home.open(&["embedded-prompt"]).await?;
+    home.served(&terminal, "embedded-prompt").await?;
+    assert_eq!(home.daemon_pid(), Some(pid));
+    let parents = parents_of(&home.worker)?;
+    ensure!(
+        parents.len() == 1 && !parents.contains(&pid),
+        "{parents:?} includes the other build's daemon {pid}"
+    );
+    // F2 opens the warning center. The fixture's unknown model causes the first warning.
+    for key in ["\x1bOQ", "\x1b[C"] {
+        terminal
+            .session
+            .writer_sender()
+            .send(key.as_bytes().to_vec())
+            .await?;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    eventually("the fallback warning", LIMIT, async || {
+        let mut screen = vt100::Parser::new(
+            /*rows*/ 40, /*cols*/ 120, /*scrollback_len*/ 0,
+        );
+        screen.process(terminal.output().as_bytes());
+        let shown = screen
+            .screen()
+            .contents()
+            .contains("Running without the administrator background server");
+        Ok(shown.then_some(()))
+    })
+    .await
+    .with_context(|| terminal.output())
 }

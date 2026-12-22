@@ -64,6 +64,7 @@ async fn usage_menu_keeps_the_recap_available_after_watching() -> anyhow::Result
         version: None,
         is_local_daemon: true,
         is_managed_daemon: false,
+        is_elevated_daemon: false,
     });
     let home = tempfile::tempdir()?;
     let path = home.path().join("config.toml");

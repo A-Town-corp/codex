@@ -119,12 +119,26 @@ fn startup_delays_composer_for_homes_without_authentication_state() -> std::io::
         |_| None,
     ));
     std::fs::write(daemon_directory.join("app-server-control.sock"), "")?;
-    assert!(!should_delay_startup_composer_for_first_login(
-        &codex_home,
-        Ok(system_config_path.clone()),
-        || panic!("daemon-owned homes should not probe managed configuration"),
-        |_| None,
-    ));
+    // An administrator process has its own daemon, so the standard socket says nothing about it.
+    #[cfg(windows)]
+    let owns_daemon = !codex_uds::is_elevated()?;
+    #[cfg(not(windows))]
+    let owns_daemon = true;
+    assert_eq!(
+        should_delay_startup_composer_for_first_login(
+            &codex_home,
+            Ok(system_config_path.clone()),
+            || {
+                assert!(
+                    !owns_daemon,
+                    "daemon-owned homes should not probe managed configuration"
+                );
+                Ok(false)
+            },
+            |_| None,
+        ),
+        !owns_daemon
+    );
     std::fs::remove_file(daemon_directory.join("app-server-control.sock"))?;
     std::fs::remove_dir(daemon_directory)?;
 

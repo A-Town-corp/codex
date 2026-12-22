@@ -137,13 +137,10 @@ async fn daemon_auto_start_preserves_bedrock_onboarding() -> Result<()> {
 
 #[tokio::test]
 #[cfg(windows)]
-async fn elevated_local_tui_uses_embedded_without_starting_daemon() -> Result<()> {
+async fn elevated_commands_refuse_standard_daemon_maintenance() -> Result<()> {
     if !codex_app_server_daemon::is_elevated()? {
         eprintln!("requires an elevated Windows runner");
         return Ok(());
-    }
-    for command in ["elevated", "elevated-resume", "elevated-fork"] {
-        daemon_startup(command).await?;
     }
     let codex = codex_utils_cargo_bin::cargo_bin("codex")?;
     let home = tempfile::tempdir()?;
@@ -214,7 +211,6 @@ async fn daemon_startup(command: &str) -> Result<()> {
     let elevated = codex_app_server_daemon::is_elevated()?;
     #[cfg(not(windows))]
     let elevated = false;
-    let elevated_launch = command.starts_with("elevated");
     let custom_oss = command.starts_with("oss-custom-");
     let codex = codex_utils_cargo_bin::cargo_bin("codex")?.canonicalize()?;
     let workspace = tempfile::tempdir()?;
@@ -411,7 +407,9 @@ model_providers.local = {{ name = "local", base_url = "{}/v1", wire_api = "respo
             )?;
         }
     }
-    let pid_file = home.path().join("app-server-daemon/daemon.pid");
+    // Administrator launches keep their record outside this temporary home.
+    let pid_file =
+        codex_app_server::daemon_state_root(home.path())?.join("app-server-daemon/daemon.pid");
     let result = async {
         let mut existing_daemon = if matches!(command, "bedrock-running" | "discovered" | "agents-no-daemon")
             || command == "oss-custom-cli"
@@ -515,13 +513,6 @@ model_providers.local = {{ name = "local", base_url = "{}/v1", wire_api = "respo
             steps.push_back(("Server:Localbackgroundserver", b"\x1b"));
             steps.push_back(("·daemon-restart-test", b"second prompt\r"));
             "Afterrestartreply"
-        } else if elevated_launch || command == "restrictive-job" && elevated {
-            if let Some(action) = command.strip_prefix("elevated-") {
-                args.push(action.into());
-                steps.push_back(("Nosessionsyet", b"\x1b"));
-            }
-            steps.push_back(("GPT-5.6-Terra", b"\x14"));
-            "Runningasadministrator:sharedbackgroundserverdisabled."
         } else if command == "restrictive-job" {
             steps.push_back(("GPT-5.6-Terra", b"\x14"));
             "Runningwithoutthesharedbackgroundserver:thisWindowslauncher"
@@ -583,11 +574,7 @@ model_providers.local = {{ name = "local", base_url = "{}/v1", wire_api = "respo
                 steps.push_back(("Nosessionsyet", b"\x1b"));
             }
             steps.push_back(("GPT-5.6-Terra", b"\x14"));
-            if elevated {
-                "Runningasadministrator:sharedbackgroundserverdisabled."
-            } else {
-                "Runningwithoutthesharedbackgroundserver:--strict-config"
-            }
+            "Runningwithoutthesharedbackgroundserver:--strict-config"
         };
         let program = if cfg!(windows) && command == "restrictive-job" {
             env.insert("CODEX_TEST_RESTRICTIVE_DAEMON_START".into(), "1".into());
@@ -842,20 +829,15 @@ model_providers.local = {{ name = "local", base_url = "{}/v1", wire_api = "respo
                         ensure!(fs::read(&pid_file)? != *previous_pid, "daemon PID did not change");
                     } else if let Some(existing_daemon) = &existing_daemon {
                         ensure!(fs::read(&pid_file)? == *existing_daemon);
-                    } else if elevated_launch {
-                        ensure!(!home.path().join("app-server-daemon").exists());
-                        ensure!(!home.path().join("packages/app-server-daemon").exists());
                     } else if bedrock_onboarding {
-                        ensure!(pid_file.exists() != elevated);
+                        ensure!(pid_file.exists());
                     } else if command == "restrictive-job" {
                         ensure!(!pid_file.exists());
-                        if !elevated {
-                            let contents = screen.screen().contents();
-                            let warning = contents.lines()
-                                .find(|line| line.contains("Running without the shared background server:"))
-                                .context("missing rendered fallback warning")?;
-                            insta::assert_snapshot!("restrictive_launcher_warning", warning.trim());
-                        }
+                        let contents = screen.screen().contents();
+                        let warning = contents.lines()
+                            .find(|line| line.contains("Running without the shared background server:"))
+                            .context("missing rendered fallback warning")?;
+                        insta::assert_snapshot!("restrictive_launcher_warning", warning.trim());
                     }
                     return Ok::<_, anyhow::Error>(());
                 }
@@ -880,14 +862,6 @@ model_providers.local = {{ name = "local", base_url = "{}/v1", wire_api = "respo
         ))
     }
     .await;
-    // Elevated fresh Bedrock onboarding already verified that no daemon started.
-    if elevated
-        && command == "bedrock"
-        && let Ok((session, Ok(Ok(())))) = &result
-    {
-        session.terminate();
-        return Ok(());
-    }
     // Stop the detached daemon, including on timeout or failed assertions.
     let stopped = Command::new(&codex)
         .env_clear()

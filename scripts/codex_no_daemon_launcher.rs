@@ -1,4 +1,6 @@
 //! User-local Windows launcher: preserve arguments and run Codex without its daemon.
+//! Built with `--cfg codex_router` it passes the arguments on unchanged, so Codex attaches
+//! to the daemon that matches its own privileges. The default build stays as the rollback.
 
 use std::env;
 use std::ffi::OsStr;
@@ -39,7 +41,7 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
         .take_while(|argument| argument.as_os_str() != OsStr::new("--"))
         .any(|argument| argument.as_os_str() == OsStr::new("--no-daemon"));
     let mut command = Command::new(&target);
-    if !has_no_daemon {
+    if !has_no_daemon && !cfg!(codex_router) {
         command.arg("--no-daemon");
     }
     let status = command

@@ -814,7 +814,9 @@ impl StatusReport {
 
         let mut server = Vec::new();
         if let Some(remote_connection) = self.remote_connection.as_ref() {
-            let value = if remote_connection.is_local_daemon {
+            let value = if remote_connection.is_elevated_daemon {
+                Line::from("Administrator background server")
+            } else if remote_connection.is_local_daemon {
                 Line::from("Local background server")
             } else {
                 let mut spans = vec![remote_connection.address.clone().into()];

@@ -4,8 +4,8 @@
 
 - Verify the local control socket with real clients of opposite elevation.
   A Windows socket denial before accept does not exercise the application check.
-  Shared elevated startup is on hold: decide from a benchmark against trimmed MCP
-  settings whether sharing still saves at least 20%.
+- Before installing the router launcher: add per-client approval ownership and per-thread
+  environment variables, and benchmark five sessions against trimmed MCP settings.
 
 ## Next
 
@@ -17,6 +17,13 @@
 - Revisit the upstream custom provider if its snapshot gains plan progress.
 
 ## Done
+
+- 2026-12-22: Plain `codex` attaches elevated terminals to the administrator daemon. In a
+  test with real terminals, two simultaneous launches shared one daemon and one MCP
+  worker, recovered onto one replacement after a crash, resumed and forked on it, and the
+  daemon and worker exited after the last terminal closed. A non-elevated terminal
+  attached to the standard daemon. Many TUI snapshots fail in this workspace because they
+  expect version 0.0.0 or Unix paths.
 
 - 2026-12-22: Peer checks now reject restricted (sandboxed) tokens. The policy test
   failed before the fix and passes after it; another test uses a real restricted

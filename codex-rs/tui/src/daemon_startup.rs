@@ -1,8 +1,9 @@
 //! Local daemon launch policy. Explicit embedded launches never discover or start a daemon;
 //! optional attachment may fall back to embedded mode, while automatic launches
 //! require a compatible shared server and a successful connection, except when
-//! the Windows launcher forbids detaching a missing server. Elevated local
-//! Windows sessions use explicit embedded behavior before discovery or startup.
+//! the Windows launcher forbids detaching a missing server. Elevated local Windows
+//! sessions attach only to the administrator daemon. If it cannot be used they run
+//! embedded with a warning, and never attach to the standard daemon.
 //! Explicit feature overrides are compared with the daemon's reported
 //! configuration; removed features are inert, and unreported features are assumed disabled.
 
@@ -61,8 +62,16 @@ pub fn uses_wsl_drvfs(codex_home: &std::path::Path) -> bool {
     }
 }
 
+pub(super) const ELEVATED_DAEMON_EXCLUSION: &str = "administrator background server failure";
+
+/// Explains why an administrator session keeps its own server. Startup errors can append log
+/// lines, which belong in the log rather than in a one-line notice.
 #[cfg(any(windows, test))]
-pub(super) const ELEVATED_LAUNCH_WARNING: &str = "Running as administrator: shared background server disabled. To enable it, restart Codex in a terminal without administrator permissions.";
+pub(super) fn elevated_fallback_warning(error: &anyhow::Error) -> String {
+    let reason = format!("{error:#}");
+    let reason = reason.lines().next().unwrap_or_default();
+    format!("Running without the administrator background server: {reason}.")
+}
 
 #[derive(Debug, thiserror::Error)]
 #[error("Cannot use the shared background server: {reason}.\n{FAILURE_HINT}")]

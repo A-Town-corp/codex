@@ -685,6 +685,7 @@ async fn stale_status_line_git_summary_update_is_ignored() {
         version: None,
         is_local_daemon: true,
         is_managed_daemon: false,
+        is_elevated_daemon: false,
     });
     chat.local_settings.tui.status_line = Some(vec!["pull-request-number".into()]);
     chat.on_thread_settings_updated(settings.clone());

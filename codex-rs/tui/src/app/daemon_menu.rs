@@ -62,6 +62,15 @@ impl App {
             Some(
                 "Manage this server on its host. Local daemon updates are unavailable for remote connections.",
             )
+        } else if self
+            .chat_widget
+            .remote_connection
+            .as_ref()
+            .is_some_and(|connection| connection.is_elevated_daemon)
+        {
+            Some(
+                "The administrator background server runs the installed Codex build and has no updates of its own.",
+            )
         } else if self.daemon_cli_executable.is_none() {
             Some("Run the Codex CLI to manage the daemon from this menu.")
         } else {
