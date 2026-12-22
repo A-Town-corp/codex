@@ -52,6 +52,7 @@ use codex_app_server_protocol::MESSAGE_BOARD_CLIENT_NAME;
 use codex_app_server_protocol::ServerNotification;
 use codex_app_server_protocol::TextPosition as AppTextPosition;
 use codex_app_server_protocol::TextRange as AppTextRange;
+use codex_app_server_transport::DaemonInstance;
 use codex_app_server_transport::WebSocketCompression;
 use codex_app_server_transport::daemon_recovery_file_path;
 use codex_config::ConfigLayerSource;
@@ -167,6 +168,9 @@ pub use crate::plugin_mcp_launch::PluginMcpLaunchArgs;
 pub use crate::transport::AppServerTransport;
 pub use crate::transport::RemoteControlStartupMode;
 pub use crate::transport::app_server_control_socket_path;
+pub use crate::transport::daemon_control_socket_path;
+pub use crate::transport::daemon_state_root;
+pub use crate::transport::default_remote_socket_path;
 pub use crate::transport::take_remote_control_disabled_env;
 pub use crate::transport::verified_local_daemon_socket;
 
@@ -824,6 +828,8 @@ pub async fn run_main_with_transport_options(
         .allow_remote_control
         .as_ref()
         .is_some_and(|requirement| !requirement.value)
+        // Remote devices must never drive the shared administrator daemon.
+        || (managed_daemon && DaemonInstance::current()? == DaemonInstance::Elevated)
     {
         RemoteControlPolicy::DisabledByRequirements
     } else {
@@ -1050,13 +1056,15 @@ pub async fn run_main_with_transport_options(
         info!("outbound router task exited (channel closed)");
     });
 
-    let recovery_file = daemon_recovery_file_path(&config.codex_home);
-    let daemon_settings_file = managed_daemon.then(|| {
-        config
-            .codex_home
-            .as_path()
-            .join("app-server-daemon/settings.json")
-    });
+    // Only a managed daemon has this state. Other servers must not depend on it.
+    let state_root = if managed_daemon {
+        daemon_state_root(&config.codex_home)?
+    } else {
+        config.codex_home.to_path_buf()
+    };
+    let recovery_file = daemon_recovery_file_path(&state_root);
+    let daemon_settings_file =
+        managed_daemon.then(|| state_root.join("app-server-daemon/settings.json"));
     let processor_handle = tokio::spawn({
         let auth_manager = Arc::clone(&auth_manager);
         let initialize_notification_sender = outgoing_message_sender.clone();

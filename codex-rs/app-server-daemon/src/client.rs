@@ -65,9 +65,20 @@ pub(crate) async fn connect(socket_path: &Path) -> Result<WebSocketStream<UnixSt
 }
 
 async fn connect_at(socket_path: &Path, url: &str) -> Result<WebSocketStream<UnixStream>> {
+    // Pin the validated directory while connecting, so its socket cannot be replaced.
+    #[cfg(windows)]
+    let (socket_path, _directory) = codex_uds::validate_private_socket_path(socket_path)
+        .with_context(|| format!("failed to connect to {}", socket_path.display()))?;
+    #[cfg(windows)]
+    let socket_path = socket_path.as_path();
     let stream = UnixStream::connect(socket_path)
         .await
         .with_context(|| format!("failed to connect to {}", socket_path.display()))?;
+    // Send nothing, not even the handshake, to a server with other privileges.
+    #[cfg(windows)]
+    stream
+        .ensure_same_session_peer()
+        .with_context(|| format!("refused app-server at {}", socket_path.display()))?;
     let (websocket, _response) = client_async(url, stream)
         .await
         .with_context(|| format!("failed to upgrade {}", socket_path.display()))?;

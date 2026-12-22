@@ -23,6 +23,7 @@ use tracing::warn;
 /// plenty for an interactive CLI.
 pub const CHANNEL_CAPACITY: usize = 128;
 
+mod daemon_instance;
 mod remote_control;
 mod stdio;
 mod unix_socket;
@@ -30,6 +31,7 @@ mod unix_socket;
 mod unix_socket_tests;
 mod websocket;
 
+pub use daemon_instance::DaemonInstance;
 pub use remote_control::REMOTE_CONTROL_DISABLED_ENV_VAR;
 pub use remote_control::RemoteControlDisabledByRequirements;
 pub use remote_control::RemoteControlEnableError;
@@ -58,15 +60,38 @@ const APP_SERVER_CONTROL_SOCKET_FILE_NAME: &str = "app-server-control.sock";
 const APP_SERVER_STARTUP_LOCK_FILE_NAME: &str = "app-server-startup.lock";
 const DAEMON_RECOVERY_FILE_NAME: &str = "loaded-threads.json";
 
-pub fn daemon_recovery_file_path(codex_home: &Path) -> PathBuf {
-    codex_home
+/// The state directory of this process's own daemon. See `DaemonInstance`.
+pub fn daemon_state_root(codex_home: &Path) -> std::io::Result<PathBuf> {
+    DaemonInstance::current()?.state_root(codex_home)
+}
+
+pub fn daemon_recovery_file_path(state_root: &Path) -> PathBuf {
+    state_root
         .join("app-server-daemon")
         .join(DAEMON_RECOVERY_FILE_NAME)
 }
 
+/// The default control socket of this process's own daemon.
 pub fn app_server_control_socket_path(codex_home: &Path) -> std::io::Result<AbsolutePathBuf> {
+    daemon_control_socket_path(&daemon_state_root(codex_home)?)
+}
+
+/// The default control socket for explicit remote and automation clients, which must not
+/// reach an administrator daemon unless the caller names its socket.
+pub fn default_remote_socket_path(codex_home: &Path) -> std::io::Result<AbsolutePathBuf> {
+    if DaemonInstance::current()? == DaemonInstance::Elevated {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "the default app-server socket is unavailable to remote clients running as administrator; use a non-elevated terminal or pass an explicit socket path",
+        ));
+    }
+    app_server_control_socket_path(codex_home)
+}
+
+/// The control socket inside a state directory from `DaemonInstance::state_root`.
+pub fn daemon_control_socket_path(state_root: &Path) -> std::io::Result<AbsolutePathBuf> {
     AbsolutePathBuf::from_absolute_path(
-        codex_home
+        state_root
             .join(APP_SERVER_CONTROL_SOCKET_DIR_NAME)
             .join(APP_SERVER_CONTROL_SOCKET_FILE_NAME),
     )
@@ -74,7 +99,7 @@ pub fn app_server_control_socket_path(codex_home: &Path) -> std::io::Result<Abso
 
 pub fn app_server_startup_lock_path(codex_home: &Path) -> std::io::Result<AbsolutePathBuf> {
     AbsolutePathBuf::from_absolute_path(
-        codex_home
+        daemon_state_root(codex_home)?
             .join(APP_SERVER_CONTROL_SOCKET_DIR_NAME)
             .join(APP_SERVER_STARTUP_LOCK_FILE_NAME),
     )

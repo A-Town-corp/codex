@@ -62,13 +62,40 @@ The Windows listener checks the kernel-reported peer before the WebSocket
 handshake. User SID, authentication ID, Windows session ID and elevation must
 match, and a peer running under a restricted token is always rejected. That covers
 sandboxed commands, which keep the parent's user, logon and desktop session. A
-missing token or failed identity query closes that connection. Clients
-using implicit daemon discovery still require both processes to be non-elevated.
-This branch does not enable a shared administrator service. Before one could be
-enabled it would need separate state in an administrator-owned directory, a peer
-check in every client (including the daemon's own probe and shutdown requests),
-per-client approval ownership, per-thread environment variables and exit after the
-last client.
+missing token or failed identity query closes that connection. The local
+daemon clients (TUI connection, version probe and shutdown request) apply the same
+check to the server before they send anything.
+
+## Standard and administrator daemons on Windows
+
+`DaemonInstance` in `codex-app-server-transport` is `Standard` or `Elevated`. It comes
+only from the process token, and selects the state root of the socket, locks, PID
+records, logs, settings and recovery file. There is no fallback from one to the other.
+
+| | Standard | Elevated |
+| --- | --- | --- |
+| State root | `CODEX_HOME` | `CodexElevated\<hash of user SID and CODEX_HOME>` in the ProgramData known folder |
+| Directory access | current user | Administrators (owner) and SYSTEM |
+| Executable | installed daemon package | the running `codex.exe`, in place |
+| Updater, bootstrap, remote control | yes | refused |
+
+An existing elevated directory with another owner, DACL or a reparse point is refused,
+never repaired. `start` and `version` refuse an elevated server that the daemon commands
+do not manage or whose executable contents differ; use `restart` to replace the latter.
+Default `--remote unix://`, `app-server proxy`, archive and queue commands never select
+the elevated daemon. Its directory is not removed on stop.
+
+Plain `codex` in an elevated terminal still runs embedded. Attaching it needs the
+startup router, per-client approval ownership and per-thread environment variables.
+
+Build with `cargo build --locked -p codex-cli --bin codex`, then from an elevated
+terminal use `codex app-server daemon start`, `version` and `stop`. `cargo test` runs
+children in a job that blocks detached daemons, so run the built
+`app_server_daemon_windows` test executable directly from `codex-rs/cli` with
+`CARGO_BIN_EXE_codex` set. Run it elevated and non-elevated: each covers one instance.
+Other suites need `RUST_MIN_STACK=8388608`, as in the `justfile`.
+
+## Control socket tests
 
 From `codex-rs`, run `cargo test --locked -p codex-uds -p codex-app-server-transport`.
 The ACL tests invoke Windows PowerShell. If it cannot load `Get-Acl` under pwsh,

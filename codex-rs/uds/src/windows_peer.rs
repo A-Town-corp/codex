@@ -2,6 +2,7 @@
 //! The socket's kernel-reported PID, rather than a PID file, identifies the token.
 
 use std::io;
+use std::os::windows::io::AsRawHandle;
 use std::os::windows::io::FromRawHandle;
 use std::os::windows::io::OwnedHandle;
 use std::os::windows::io::RawSocket;
@@ -120,6 +121,25 @@ pub(super) enum PeerPolicy {
     SameSession,
 }
 
+/// Reports whether this process has administrator privileges, rather than merely
+/// belonging to an administrator account.
+pub fn is_elevated() -> io::Result<bool> {
+    let token = current_process_token()?;
+    Ok(Session::read(token.as_raw_handle())?.elevated)
+}
+
+fn current_process_token() -> io::Result<OwnedHandle> {
+    let mut token = ptr::null_mut();
+    // SAFETY: the pseudo handle is always valid, and a successful call gives us ownership
+    // of the token handle written to the live local.
+    unsafe {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(OwnedHandle::from_raw_handle(token))
+    }
+}
+
 pub(super) fn validate_peer(socket: RawSocket, policy: PeerPolicy) -> io::Result<()> {
     let mut pid = 0u32;
     let mut returned = 0;
@@ -162,11 +182,8 @@ pub(super) fn validate_peer(socket: RawSocket, policy: PeerPolicy) -> io::Result
         return Err(io::Error::last_os_error());
     }
     let _token = unsafe { OwnedHandle::from_raw_handle(token) };
-    let mut current_token = ptr::null_mut();
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut current_token) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let _current_token = unsafe { OwnedHandle::from_raw_handle(current_token) };
+    let current_token = current_process_token()?;
+    let current_token = current_token.as_raw_handle();
     let current_user = crate::windows_security::token_user(current_token)?;
     let peer_user = crate::windows_security::token_user(token)?;
     let same_user = unsafe {

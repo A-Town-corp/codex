@@ -1628,7 +1628,7 @@ async fn dispatch_cli(
                         Some(socket_path) => socket_path,
                         None => {
                             let codex_home = find_codex_home()?;
-                            codex_app_server::app_server_control_socket_path(&codex_home)?
+                            codex_app_server::default_remote_socket_path(&codex_home)?
                         }
                     };
                     app_server_proxy::run(socket_path.as_path()).await?;

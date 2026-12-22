@@ -204,13 +204,13 @@ impl PidBackend {
                 }
                 match self.command_kind {
                     PidCommandKind::AppServer { .. } => {
-                        let codex_home = self
+                        let state_root = self
                             .pid_file
                             .parent()
                             .and_then(Path::parent)
-                            .context("daemon pid path has no Codex home")?;
+                            .context("daemon pid path has no state root")?;
                         let socket_path =
-                            codex_app_server_transport::app_server_control_socket_path(codex_home)?;
+                            codex_app_server_transport::daemon_control_socket_path(state_root)?;
                         if let Err(err) =
                             crate::client::request_shutdown(socket_path.as_path(), pid).await
                         {

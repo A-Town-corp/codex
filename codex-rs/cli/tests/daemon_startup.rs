@@ -147,14 +147,19 @@ async fn elevated_local_tui_uses_embedded_without_starting_daemon() -> Result<()
     }
     let codex = codex_utils_cargo_bin::cargo_bin("codex")?;
     let home = tempfile::tempdir()?;
-    for operation in ["start", "restart"] {
+    for operation in [
+        &["bootstrap"][..],
+        &["enable-remote-control"],
+        &["update", "--from-cli", "--yes"],
+    ] {
         let output = Command::new(&codex)
             .env("CODEX_HOME", home.path())
-            .args(["app-server", "daemon", operation])
+            .args(["app-server", "daemon"])
+            .args(operation)
             .output()?;
         ensure!(
             !output.status.success(),
-            "{operation} must reject elevation"
+            "{operation:?} must reject elevation"
         );
         ensure!(
             String::from_utf8_lossy(&output.stderr).contains("non-elevated terminal"),
@@ -889,6 +894,14 @@ model_providers.local = {{ name = "local", base_url = "{}/v1", wire_api = "respo
         .envs(&env)
         .args(["app-server", "daemon", "stop"])
         .output()?;
+    // Elevated commands keep their state outside this temporary home.
+    #[cfg(windows)]
+    if elevated {
+        let state_root = codex_app_server::daemon_state_root(home.path())?;
+        if state_root.try_exists()? {
+            std::fs::remove_dir_all(state_root)?;
+        }
+    }
     let (session, result) = result?;
     session.terminate();
     result??;

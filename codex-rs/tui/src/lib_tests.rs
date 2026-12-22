@@ -792,8 +792,10 @@ async fn default_daemon_auto_connect_skips_missing_socket() -> color_eyre::Resul
 async fn default_daemon_auto_connect_probes_socket_only() -> color_eyre::Result<()> {
     let codex_home = TempDir::new()?;
     let socket_path = codex_app_server_client::app_server_control_socket_path(codex_home.path())?;
+    // An elevated runner's socket is in the shared administrator directory. Never create
+    // that with other permissions: every later elevated daemon would refuse it.
     #[cfg(windows)]
-    {
+    if !codex_uds::is_elevated()? {
         let parent = socket_path.as_path().parent().expect("socket parent");
         std::fs::create_dir_all(parent)?;
         let listener = codex_uds::UnixListener::bind(socket_path.as_path()).await?;
@@ -809,9 +811,9 @@ async fn default_daemon_auto_connect_probes_socket_only() -> color_eyre::Result<
         socket_path.as_path().parent().expect("socket parent"),
     )
     .await?;
-    let _listener = codex_uds::UnixListener::bind(socket_path.as_path()).await?;
+    let listener = codex_uds::UnixListener::bind(socket_path.as_path()).await?;
 
-    let expected = Some(socket_path);
+    let expected = Some(socket_path.clone());
     #[cfg(windows)]
     let expected = {
         // Existing Windows CI may run elevated; an elevated listener must
@@ -830,6 +832,13 @@ async fn default_daemon_auto_connect_probes_socket_only() -> color_eyre::Result<
         maybe_probe_default_daemon_socket(codex_home.path()).await,
         expected
     );
+    drop(listener);
+    #[cfg(windows)]
+    if codex_uds::is_elevated()?
+        && let Some(state_root) = socket_path.as_path().ancestors().nth(2)
+    {
+        std::fs::remove_dir_all(state_root)?;
+    }
     Ok(())
 }
 

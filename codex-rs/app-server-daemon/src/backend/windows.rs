@@ -1,6 +1,6 @@
 //! Windows process identity and file locks. Keep a process handle across shutdown
 //! so PID reuse can never redirect forced termination to a different process.
-//! Managed servers must not elevate ordinary clients sharing the account's socket.
+//! Elevated servers launch only from administrator-only state, so they never serve ordinary clients.
 //! Installer jobs contain extraction processes when an update is cancelled.
 //! Detached launches stop the launcher's original stdio handles from propagating.
 //! Launch probes distinguish job restrictions from other failures without running the binary.
@@ -17,6 +17,7 @@ use std::process::Stdio;
 
 use anyhow::Context;
 use anyhow::Result;
+use codex_app_server_transport::DaemonInstance;
 use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
 use windows_sys::Win32::Foundation::ERROR_INVALID_HANDLE;
 use windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER;
@@ -28,10 +29,6 @@ use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
 use windows_sys::Win32::Foundation::SetHandleInformation;
 use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
 use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
-use windows_sys::Win32::Security::GetTokenInformation;
-use windows_sys::Win32::Security::TOKEN_ELEVATION;
-use windows_sys::Win32::Security::TOKEN_QUERY;
-use windows_sys::Win32::Security::TokenElevation;
 use windows_sys::Win32::Storage::FileSystem::LOCKFILE_EXCLUSIVE_LOCK;
 use windows_sys::Win32::Storage::FileSystem::LOCKFILE_FAIL_IMMEDIATELY;
 use windows_sys::Win32::Storage::FileSystem::LockFileEx;
@@ -49,7 +46,6 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::Win32::System::Threading::GetProcessId;
 use windows_sys::Win32::System::Threading::GetProcessTimes;
 use windows_sys::Win32::System::Threading::OpenProcess;
-use windows_sys::Win32::System::Threading::OpenProcessToken;
 use windows_sys::Win32::System::Threading::PROCESS_ACCESS_RIGHTS;
 use windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION;
 use windows_sys::Win32::System::Threading::PROCESS_SYNCHRONIZE;
@@ -92,33 +88,29 @@ pub(super) fn spawn_without_inheriting_stdio(
 /// Reports whether this process has administrator privileges, rather than
 /// merely belonging to an administrator account.
 pub fn is_elevated() -> Result<bool> {
-    let mut token = std::ptr::null_mut();
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-        return Err(io::Error::last_os_error()).context("failed to query daemon launcher token");
-    }
-    let token = unsafe { OwnedHandle::from_raw_handle(token) };
-    let mut elevation: TOKEN_ELEVATION = unsafe { std::mem::zeroed() };
-    let mut returned = 0;
-    if unsafe {
-        GetTokenInformation(
-            token.as_raw_handle(),
-            TokenElevation,
-            (&mut elevation as *mut TOKEN_ELEVATION).cast(),
-            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
-            &mut returned,
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error())
-            .context("failed to query daemon launcher elevation");
-    }
-    Ok(elevation.TokenIsElevated != 0)
+    let instance =
+        DaemonInstance::current().context("failed to query daemon launcher elevation")?;
+    Ok(instance == DaemonInstance::Elevated)
 }
 
+/// Guards operations that only the standard daemon supports.
 pub(crate) fn ensure_not_elevated() -> Result<()> {
     anyhow::ensure!(
         !is_elevated()?,
-        "start the Windows daemon from a non-elevated terminal; shared clients must not inherit administrator privileges"
+        "run this from a non-elevated terminal; the administrator daemon has no updater, bootstrap or remote control"
+    );
+    Ok(())
+}
+
+/// The last gate before any spawn: an administrator process may only launch a server
+/// whose state is administrator-only, so standard clients never reach its privileges.
+pub(super) fn ensure_launch_matches_instance(pid_file: &Path, is_server: bool) -> Result<()> {
+    if is_server && codex_uds::is_elevated_state_path(pid_file)? {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        !is_elevated()?,
+        "start the standard Windows daemon from a non-elevated terminal; shared clients must not inherit administrator privileges"
     );
     Ok(())
 }

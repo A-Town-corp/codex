@@ -40,7 +40,7 @@ pub fn resolve_remote_addr(addr: &str) -> color_eyre::Result<RemoteAppServerEndp
     if let Some(socket_path) = addr.strip_prefix("unix://") {
         let socket_path = if socket_path.is_empty() {
             let codex_home = find_codex_home().wrap_err("failed to resolve CODEX_HOME")?;
-            crate::app_server_control_socket_path(&codex_home).map_err(color_eyre::Report::new)?
+            crate::default_remote_socket_path(&codex_home).map_err(color_eyre::Report::new)?
         } else {
             AbsolutePathBuf::relative_to_current_dir(socket_path)
                 .map_err(color_eyre::Report::new)?

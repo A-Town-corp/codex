@@ -29,12 +29,18 @@ fn resolve_remote_addr_accepts_secure_websocket_url() {
 #[test]
 fn resolve_remote_addr_accepts_default_socket() -> color_eyre::Result<()> {
     let codex_home = find_codex_home().wrap_err("failed to resolve CODEX_HOME")?;
-    assert_eq!(
-        resolve_remote_addr("unix://")?,
-        RemoteAppServerEndpoint::UnixSocket {
-            socket_path: crate::app_server_control_socket_path(&codex_home)?,
-        }
-    );
+    let resolved = resolve_remote_addr("unix://");
+    // Windows CI may run elevated, where remote clients have no default socket.
+    match crate::default_remote_socket_path(&codex_home) {
+        Ok(socket_path) => assert_eq!(
+            resolved?,
+            RemoteAppServerEndpoint::UnixSocket { socket_path }
+        ),
+        Err(expected) => assert_eq!(
+            resolved.expect_err("no default socket").to_string(),
+            expected.to_string()
+        ),
+    }
     Ok(())
 }
 

@@ -21,6 +21,7 @@ use tokio::io::ReadBuf;
 /// supported by the platform (0700 on Unix, a protected user-only DACL on Windows).
 /// Windows rejects existing directories unless they already have that owner and DACL;
 /// changing permissions cannot revoke access held through preexisting handles.
+/// Directories in `elevated_state_base` admit only administrators and SYSTEM instead.
 pub async fn prepare_private_socket_directory(socket_dir: impl AsRef<Path>) -> IoResult<()> {
     platform::prepare_private_socket_directory(socket_dir.as_ref()).await
 }
@@ -66,10 +67,11 @@ impl UnixStream {
         self.inner.validate_peer(windows_peer::PeerPolicy::Standard)
     }
 
-    /// Reject clients outside this Windows user, logon, desktop session or elevation
-    /// context before accepting any local control RPCs.
+    /// Reject peers outside this Windows user, logon, desktop session or elevation
+    /// context. Servers call this before accepting any local control RPCs, and local
+    /// daemon clients before sending any data.
     #[cfg(windows)]
-    pub fn ensure_same_session_client(&self) -> IoResult<()> {
+    pub fn ensure_same_session_peer(&self) -> IoResult<()> {
         self.inner
             .validate_peer(windows_peer::PeerPolicy::SameSession)
     }
@@ -373,7 +375,20 @@ mod platform {
 mod lib_tests;
 
 #[cfg(windows)]
+mod windows_elevated;
+#[cfg(windows)]
+pub use windows_elevated::elevated_state_base;
+#[cfg(windows)]
+pub use windows_elevated::is_elevated_state_path;
+#[cfg(windows)]
+pub use windows_elevated::validate_elevated_state_root;
+
+#[cfg(windows)]
 mod windows_security;
+#[cfg(windows)]
+pub use windows_security::current_user_sid;
+#[cfg(windows)]
+pub use windows_security::prepare_private_directory;
 
 #[cfg(windows)]
 mod windows_socket_validation;
@@ -382,3 +397,5 @@ pub use windows_socket_validation::validate_private_socket_path;
 
 #[cfg(windows)]
 mod windows_peer;
+#[cfg(windows)]
+pub use windows_peer::is_elevated;

@@ -451,6 +451,7 @@ fn manual_update_daemon(home: &TempDir) -> (Daemon, String) {
     std::fs::write(state.join("app-server.stderr.log"), b"").unwrap();
     (
         Daemon {
+            instance: crate::DaemonInstance::Standard,
             caller: crate::Caller::LifecycleCommand,
             socket_path: home.path().join("app-server-control/server.sock"),
             pid_file: state.join("app-server.pid"),
@@ -1048,7 +1049,7 @@ async fn daemon_start_and_restart_preserve_launch_features() {
     ] {
         let home = TempDir::new_in("/tmp").unwrap();
         let (mut daemon, _) = manual_update_daemon(&home);
-        daemon.socket_path = crate::app_server_control_socket_path(home.path())
+        daemon.socket_path = crate::daemon_control_socket_path(home.path())
             .unwrap()
             .into_path_buf();
         let args_path = home.path().join("launch-args");

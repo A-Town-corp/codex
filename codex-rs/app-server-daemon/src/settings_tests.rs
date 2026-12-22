@@ -145,7 +145,7 @@ async fn telemetry_distinguishes_presence_from_default_values() -> anyhow::Resul
     ] {
         tokio::fs::write(&path, contents).await?;
         assert_eq!(
-            crate::telemetry::settings_tags(home.path())
+            crate::telemetry::settings_tags_in(home.path())
                 .await
                 .map(|(_, value)| value),
             ["enabled", presence, presence, presence]

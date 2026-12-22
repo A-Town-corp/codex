@@ -188,13 +188,24 @@ pub const HANDOFF_ENV: &str = "CODEX_DAEMON_TELEMETRY_HANDOFF";
 /// Only presence and enabled state leave the settings reader, never values or contents.
 /// Missing files mean defaults; unreadable or invalid settings remain unknown.
 pub async fn settings_tags(codex_home: &Path) -> [(&'static str, &'static str); 4] {
-    let path = codex_home
+    match codex_app_server_transport::daemon_state_root(codex_home) {
+        Ok(state_root) => settings_tags_in(&state_root).await,
+        Err(_) => UNKNOWN_SETTINGS_TAGS,
+    }
+}
+
+pub(crate) async fn settings_tags_in(state_root: &Path) -> [(&'static str, &'static str); 4] {
+    let path = state_root
         .join(crate::STATE_DIR_NAME)
         .join(crate::SETTINGS_FILE_NAME);
-    crate::settings::telemetry_tags(&path).await.unwrap_or([
-        ("auto_update", "unknown"),
-        ("auto_update_setting", "unknown"),
-        ("update_interval_setting", "unknown"),
-        ("shutdown_grace_setting", "unknown"),
-    ])
+    crate::settings::telemetry_tags(&path)
+        .await
+        .unwrap_or(UNKNOWN_SETTINGS_TAGS)
 }
+
+const UNKNOWN_SETTINGS_TAGS: [(&str, &str); 4] = [
+    ("auto_update", "unknown"),
+    ("auto_update_setting", "unknown"),
+    ("update_interval_setting", "unknown"),
+    ("shutdown_grace_setting", "unknown"),
+];

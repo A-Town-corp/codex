@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use anyhow::Result;
+use codex_app_server_transport::DaemonInstance;
 use codex_http_client::ClientRouteClass;
 use codex_http_client::HttpClientFactory;
 use codex_http_client::RouteAwareClientPool;
@@ -51,7 +52,8 @@ pub struct CliUpdate(Daemon);
 
 impl CliUpdate {
     pub async fn pending() -> Result<Option<Self>> {
-        let daemon = Daemon::from_environment();
+        // Only the standard daemon has packages to update, even if this CLI is elevated.
+        let daemon = Daemon::for_instance(DaemonInstance::Standard);
         if let Err(err) = &daemon
             && let Some(io) = err.downcast_ref::<std::io::Error>()
             && io.kind() == std::io::ErrorKind::NotFound
@@ -144,7 +146,11 @@ const CHECK_REQUEST: &[u8; 7] = b"check?\n";
 /// Ensure the managed updater is running and ask it to advance its first scheduled check.
 /// Shutdown cancels waits but lets an in-progress launch finish publishing its PID.
 pub async fn request_background_update_check(shutdown: impl Future<Output = ()>) -> Result<()> {
-    request_background_update_check_for(&Daemon::from_environment()?, shutdown).await
+    let daemon = Daemon::from_environment()?;
+    if daemon.instance == DaemonInstance::Elevated {
+        return Ok(());
+    }
+    request_background_update_check_for(&daemon, shutdown).await
 }
 
 async fn request_background_update_check_for(

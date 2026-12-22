@@ -307,7 +307,7 @@ async fn control_peer_checked_across_processes() -> std::io::Result<()> {
         .spawn()?;
     let outcome = tokio::time::timeout(deadline, async {
         let mut stream = listener.accept().await?;
-        stream.ensure_same_session_client()?;
+        stream.ensure_same_session_peer()?;
         stream.write_all(&[1]).await
     })
     .await;
@@ -325,7 +325,7 @@ async fn implicit_peer_validation_rejects_elevated_listener() {
     let mut listener = UnixListener::bind(&path).await.unwrap();
     let client = UnixStream::connect(&path).await.unwrap();
     let server = listener.accept().await.unwrap();
-    server.ensure_same_session_client().unwrap();
+    server.ensure_same_session_peer().unwrap();
     // PowerShell inherits our token and supplies an independent elevation oracle.
     let output = std::process::Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", "([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)"])

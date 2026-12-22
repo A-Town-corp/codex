@@ -179,7 +179,7 @@ async fn run_control_socket_acceptor(
         };
 
         #[cfg(windows)]
-        if let Err(err) = stream.ensure_same_session_client() {
+        if let Err(err) = stream.ensure_same_session_peer() {
             warn!("rejecting Windows control socket client: {err}");
             continue;
         }

@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
+use codex_app_server_transport::DaemonInstance;
 use codex_install_context::CodexPackageManifest;
 use codex_install_context::InstallContext;
 
@@ -27,7 +28,11 @@ pub struct InstallRequest {
 }
 
 /// Prepare a missing package while the caller holds the daemon operation lock.
+/// The elevated daemon runs the calling executable in place and never needs a package.
 pub(super) async fn prepare(daemon: &Daemon, settings: &DaemonSettings) -> Result<()> {
+    if daemon.instance == DaemonInstance::Elevated {
+        return Ok(());
+    }
     let source = InstallContext::current().package_layout.as_ref();
     // Keep package replacement state out of the CLI dispatcher's async stack frame.
     Box::pin(prepare_from_package(

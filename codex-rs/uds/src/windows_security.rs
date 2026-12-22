@@ -21,7 +21,23 @@ use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::Win32::System::Threading::OpenProcessToken;
 
-pub(super) fn prepare_private_directory(path: &Path) -> io::Result<()> {
+/// Who may use a private directory. Both policies are exact: anything else is refused.
+#[derive(Clone, Copy)]
+pub(super) enum DirectoryAccess {
+    CurrentUser,
+    Administrators,
+}
+
+/// Blocking form of `prepare_private_socket_directory`.
+pub fn prepare_private_directory(path: &Path) -> io::Result<()> {
+    match crate::windows_elevated::elevated_levels(path)? {
+        Some(levels) => crate::windows_elevated::prepare_levels(&levels),
+        None => create_private_directory(path, DirectoryAccess::CurrentUser),
+    }
+}
+
+/// The current user's SID in its string form.
+pub fn current_user_sid() -> io::Result<String> {
     let user = current_user()?;
     let user_sid = unsafe { (*(user.as_ptr().cast::<TOKEN_USER>())).User.Sid };
     let mut sid_string = ptr::null_mut();
@@ -35,10 +51,18 @@ pub(super) fn prepare_private_directory(path: &Path) -> io::Result<()> {
     let sid =
         String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(sid_string, sid_length) });
     unsafe { LocalFree(sid_string as _) };
-    let sddl: Vec<u16> = format!("O:{sid}D:P(A;OICI;FA;;;{sid})")
-        .encode_utf16()
-        .chain(Some(0))
-        .collect();
+    Ok(sid)
+}
+
+pub(super) fn create_private_directory(path: &Path, access: DirectoryAccess) -> io::Result<()> {
+    let sddl = match access {
+        DirectoryAccess::CurrentUser => {
+            let sid = current_user_sid()?;
+            format!("O:{sid}D:P(A;OICI;FA;;;{sid})")
+        }
+        DirectoryAccess::Administrators => "O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)".to_string(),
+    };
+    let sddl: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
     let mut descriptor = ptr::null_mut();
     if unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -82,7 +106,7 @@ pub(super) fn prepare_private_directory(path: &Path) -> io::Result<()> {
         }
         // Changing a DACL cannot revoke handles already held by another user.
         // Existing directories must already meet our private-directory contract.
-        let _guard = crate::windows_socket_validation::validate_private_directory(&path)?;
+        let _guard = crate::windows_socket_validation::validate_directory(&path, access)?;
         Ok(())
     })();
     unsafe { LocalFree(descriptor as _) };

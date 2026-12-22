@@ -204,8 +204,14 @@ fn queue_rejects_unsupported_options() -> Result<()> {
         ("queue -s read-only", "`--sandbox`"),
         ("--approve-for-me queue", "`--approve-for-me`"),
         ("prompt queue", "positional prompt; use `--message`"),
-        ("-C . queue --remote unix://", "`--cd` with `--remote`"),
-        ("--remote unix:// queue -C .", "`--cd` with `--remote`"),
+        (
+            "-C . queue --remote unix://queue.sock",
+            "`--cd` with `--remote`",
+        ),
+        (
+            "--remote unix://queue.sock queue -C .",
+            "`--cd` with `--remote`",
+        ),
     ] {
         let output = std::process::Command::new(codex_utils_cargo_bin::cargo_bin("codex")?)
             .env("CODEX_HOME", codex_home.path())

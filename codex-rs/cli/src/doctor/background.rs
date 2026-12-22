@@ -41,8 +41,21 @@ struct ConfiguredUpdater {
 /// be treated as failures. A stale socket is a warning because it can explain
 /// client connection problems without proving the daemon itself is broken.
 pub(super) async fn background_server_check(config: &Config) -> DoctorCheck {
+    match codex_app_server::daemon_state_root(&config.codex_home) {
+        Ok(state_root) => state_root_check(&state_root).await,
+        Err(err) => DoctorCheck::new(
+            "app_server.status",
+            "app-server",
+            CheckStatus::Warning,
+            "background server state directory is not usable",
+        )
+        .detail(err.to_string()),
+    }
+}
+
+async fn state_root_check(state_root: &Path) -> DoctorCheck {
     let mut details = Vec::new();
-    let state_dir = config.codex_home.join(STATE_DIR_NAME);
+    let state_dir = state_root.join(STATE_DIR_NAME);
     details.push(format!("daemon state dir: {}", state_dir.display()));
     push_file_detail(
         &mut details,
@@ -67,7 +80,7 @@ pub(super) async fn background_server_check(config: &Config) -> DoctorCheck {
     );
     push_configured_updater(&mut details, &state_dir.join(SETTINGS_FILE_NAME));
 
-    let socket_path = match codex_app_server::app_server_control_socket_path(&config.codex_home) {
+    let socket_path = match codex_app_server::daemon_control_socket_path(state_root) {
         Ok(socket_path) => socket_path,
         Err(err) => {
             return DoctorCheck::new(
@@ -247,9 +260,9 @@ mod tests {
             .expect("config")
     }
 
-    fn create_socket_placeholder(config: &Config) {
-        let socket_path = codex_app_server::app_server_control_socket_path(&config.codex_home)
-            .expect("socket path");
+    fn create_socket_placeholder(state_root: &Path) {
+        let socket_path =
+            codex_app_server::daemon_control_socket_path(state_root).expect("socket path");
         std::fs::create_dir_all(socket_path.parent().expect("socket parent"))
             .expect("create socket dir");
         std::fs::write(socket_path, "").expect("create socket placeholder");
@@ -289,10 +302,9 @@ mod tests {
     #[tokio::test]
     async fn failed_version_probe_reports_unavailable() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let config = test_config(temp.path().to_path_buf()).await;
-        create_socket_placeholder(&config);
+        create_socket_placeholder(temp.path());
 
-        let check = background_server_check(&config).await;
+        let check = state_root_check(temp.path()).await;
 
         assert_eq!(check.status, CheckStatus::Warning);
         assert_eq!(
@@ -322,9 +334,8 @@ mod tests {
             r#"{"updater":{"autoUpdateEnabled":false,"updateIntervalMinutes":90}}"#,
         )
         .expect("settings");
-        let config = test_config(temp.path().to_path_buf()).await;
 
-        let check = background_server_check(&config).await;
+        let check = state_root_check(temp.path()).await;
         let details = check
             .details
             .iter()

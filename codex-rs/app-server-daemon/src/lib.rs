@@ -42,7 +42,8 @@ pub use backend::BackendKind;
 use backend::BackendPaths;
 use codex_app_server_protocol::RemoteControlConnectionStatus;
 use codex_app_server_protocol::RemoteControlPairingStartResponse;
-use codex_app_server_transport::app_server_control_socket_path;
+use codex_app_server_transport::DaemonInstance;
+use codex_app_server_transport::daemon_control_socket_path;
 use codex_utils_home_dir::find_codex_home;
 use managed_install::managed_codex_bin;
 #[cfg(any(unix, windows))]
@@ -245,13 +246,6 @@ enum RestartDecision {
 
 pub async fn run(command: LifecycleCommand) -> Result<LifecycleOutput> {
     ensure_supported_platform()?;
-    #[cfg(windows)]
-    if matches!(
-        command,
-        LifecycleCommand::Start { .. } | LifecycleCommand::Restart { .. }
-    ) {
-        backend::windows::ensure_not_elevated()?;
-    }
     // Keep daemon package preparation off callers' async stack frames.
     Box::pin(Daemon::from_environment()?.run(command)).await
 }
@@ -287,6 +281,8 @@ pub async fn enable_remote_control_on_socket(
 /// Starts a manual pairing session through an already-running daemon app-server.
 pub async fn start_remote_control_pairing() -> Result<RemoteControlPairingStartResponse> {
     ensure_supported_platform()?;
+    #[cfg(windows)]
+    backend::windows::ensure_not_elevated()?;
     let daemon = Daemon::from_environment()?;
     remote_control_client::start_pairing(&daemon.socket_path).await
 }
@@ -314,16 +310,23 @@ pub use backend::stderr_log::stderr_writer;
 /// Full queues and oversized records are dropped; shutdown never waits for disk I/O.
 /// Native and other-process stderr writes remain best effort during pruning.
 pub fn maintain_stderr_log() -> Result<()> {
-    backend::stderr_log::start(
-        Daemon::from_environment()?
-            .pid_file
-            .with_extension("stderr.log"),
-    );
+    let daemon = Daemon::from_environment()?;
+    // The log opens before the server prepares its directories. An administrator must not
+    // write through a directory that someone else put there first.
+    #[cfg(windows)]
+    if daemon.instance == DaemonInstance::Elevated
+        && let Some(state_dir) = daemon.pid_file.parent()
+    {
+        codex_uds::prepare_private_directory(state_dir)?;
+    }
+    backend::stderr_log::start(daemon.pid_file.with_extension("stderr.log"));
     Ok(())
 }
 
 /// Checks the current locally managed daemon update policy.
 pub async fn ensure_updates_allowed() -> Result<()> {
+    #[cfg(windows)]
+    backend::windows::ensure_not_elevated()?;
     update_policy::ensure_allowed(&Daemon::from_environment()?).await
 }
 
@@ -359,6 +362,7 @@ enum Caller {
 
 #[derive(Clone)]
 struct Daemon {
+    instance: DaemonInstance,
     caller: Caller,
     socket_path: PathBuf,
     pid_file: PathBuf,
@@ -370,12 +374,25 @@ struct Daemon {
 
 impl Daemon {
     fn from_environment() -> Result<Self> {
+        Self::for_instance(DaemonInstance::current()?)
+    }
+
+    fn for_instance(instance: DaemonInstance) -> Result<Self> {
         let codex_home = find_codex_home().context("failed to resolve CODEX_HOME")?;
-        let socket_path = app_server_control_socket_path(codex_home.as_path())?
+        let state_root = instance
+            .state_root(codex_home.as_path())
+            .context("failed to select the daemon state directory")?;
+        let socket_path = daemon_control_socket_path(&state_root)?
             .as_path()
             .to_path_buf();
-        let state_dir = codex_home.as_path().join(STATE_DIR_NAME);
-        let managed_codex_bin = managed_codex_bin(codex_home.as_path());
+        let state_dir = state_root.join(STATE_DIR_NAME);
+        let managed_codex_bin = match instance {
+            DaemonInstance::Standard => managed_codex_bin(codex_home.as_path()),
+            // Resolve links now, so retargeting one cannot change what this start launches.
+            DaemonInstance::Elevated => std::env::current_exe()
+                .and_then(std::fs::canonicalize)
+                .context("failed to resolve the running Codex executable")?,
+        };
         // Old CLIs must not mistake a daemon-owned installation for their backend.
         let (pid_file, update_pid_file) =
             if managed_codex_bin.starts_with(codex_home.as_path().join("packages/standalone")) {
@@ -384,6 +401,7 @@ impl Daemon {
                 (DAEMON_PID_FILE_NAME, DAEMON_UPDATE_PID_FILE_NAME)
             };
         Ok(Self {
+            instance,
             caller: Caller::LifecycleCommand,
             socket_path,
             pid_file: state_dir.join(pid_file),
@@ -406,13 +424,16 @@ impl Daemon {
             self.settings_file
                 .parent()
                 .and_then(Path::parent)
-                .context("daemon settings path has no Codex home")?,
+                .context("daemon settings path has no state root")?,
         ))
     }
 
     // Call only after taking the operation lock: an explicit update may have
     // migrated the package and PID namespace while this command was waiting.
     fn current_installation(&self) -> Result<Self> {
+        if self.instance == DaemonInstance::Elevated {
+            return Ok(self.clone());
+        }
         let managed_codex_bin = self.current_managed_codex_bin()?;
         let home = self
             .settings_file
@@ -468,6 +489,9 @@ impl Daemon {
             .map_err(StartError::at("load_settings"))?;
         let (status, backend, pid, info) = if let Ok(info) = client::probe(&self.socket_path).await
         {
+            self.ensure_running_build(&settings)
+                .await
+                .map_err(StartError::at("check_running"))?;
             (
                 LifecycleStatus::AlreadyRunning,
                 self.running_backend(&settings)
@@ -482,11 +506,15 @@ impl Daemon {
             .map_err(StartError::at("check_running"))?
             .is_some()
         {
+            let info = self.wait_until_ready().await?;
+            self.ensure_running_build(&settings)
+                .await
+                .map_err(StartError::at("check_running"))?;
             (
                 LifecycleStatus::AlreadyRunning,
                 Some(BackendKind::Pid),
                 None,
-                self.wait_until_ready().await?,
+                info,
             )
         } else {
             // A fresh start must ignore snapshots left by older stop clients.
@@ -738,6 +766,7 @@ impl Daemon {
     async fn version(&self) -> Result<LifecycleOutput> {
         let settings = self.load_settings().await?;
         let info = client::probe(&self.socket_path).await?;
+        self.ensure_running_build(&settings).await?;
         Ok(self
             .output(
                 LifecycleStatus::Running,
@@ -1006,6 +1035,28 @@ impl Daemon {
         })
     }
 
+    /// Refuses an elevated server that this command does not manage or that runs another
+    /// build. The standard daemon has its own package and may differ from the CLI.
+    async fn ensure_running_build(&self, settings: &DaemonSettings) -> Result<()> {
+        if self.instance == DaemonInstance::Standard {
+            return Ok(());
+        }
+        let backend = self
+            .running_backend_instance(settings)
+            .await?
+            .context("app server is running but is not managed by codex app-server daemon")?;
+        let expected = managed_install::executable_identity(&self.managed_codex_bin).await?;
+        // The version alone cannot tell two builds of one release apart.
+        anyhow::ensure!(
+            backend
+                .running_executable_identity()
+                .await?
+                .is_some_and(|running| running.same_contents(&expected)),
+            "the administrator daemon is running a different Codex build; run `codex app-server daemon restart` from an elevated terminal to replace it"
+        );
+        Ok(())
+    }
+
     async fn running_backend(&self, settings: &DaemonSettings) -> Result<Option<BackendKind>> {
         Ok(self
             .running_backend_instance(settings)
@@ -1040,6 +1091,9 @@ impl Daemon {
     }
 
     async fn ensure_managed_updater(&self, settings: &DaemonSettings) -> Result<bool> {
+        if self.instance == DaemonInstance::Elevated {
+            return Ok(false);
+        }
         let updater = backend::pid_update_loop_backend(self.backend_paths(settings));
         // On a policy read error leave the worker alive. Its scheduled check
         // retries policy loading before it can install anything.
@@ -1093,6 +1147,9 @@ impl Daemon {
     }
 
     fn current_managed_codex_bin(&self) -> Result<PathBuf> {
+        if self.instance == DaemonInstance::Elevated {
+            return Ok(self.managed_codex_bin.clone());
+        }
         // An installer can move a legacy binary into bin/ while this updater runs.
         let home = self
             .settings_file
@@ -1161,7 +1218,8 @@ impl Daemon {
             codex_bin: managed_codex_bin.to_path_buf(),
             pid_file: self.pid_file.clone(),
             update_pid_file: self.update_pid_file.clone(),
-            remote_control_enabled: settings.remote_control_enabled,
+            remote_control_enabled: settings.remote_control_enabled
+                && self.instance == DaemonInstance::Standard,
             feature_overrides: settings.feature_overrides.clone(),
         }
     }
@@ -1452,6 +1510,7 @@ mod tests {
         let legacy = home.path().join("packages/standalone/current");
         std::fs::create_dir_all(&legacy).expect("legacy selection");
         let daemon = Daemon {
+            instance: super::DaemonInstance::Standard,
             caller: super::Caller::LifecycleCommand,
             socket_path: home.path().join("server.sock"),
             pid_file: state.join(super::LEGACY_PID_FILE_NAME),
@@ -1486,6 +1545,7 @@ mod tests {
         let temp = TempDir::new().expect("temp dir");
         let state = temp.path().join("missing-home").join("daemon-state");
         let daemon = Daemon {
+            instance: super::DaemonInstance::Standard,
             caller: super::Caller::LifecycleCommand,
             socket_path: state.join("server.sock"),
             pid_file: state.join("server.pid"),
@@ -1512,6 +1572,7 @@ mod tests {
             .await
             .expect("private state directory");
         let daemon = Daemon {
+            instance: super::DaemonInstance::Standard,
             caller: super::Caller::LifecycleCommand,
             socket_path: home.path().join("server.sock"),
             pid_file: state.join("server.pid"),
@@ -1564,6 +1625,7 @@ mod tests {
             .expect("current local build");
         let state = home.path().join("app-server-daemon");
         let daemon = Daemon {
+            instance: super::DaemonInstance::Standard,
             caller: super::Caller::LifecycleCommand,
             socket_path: home
                 .path()
@@ -1592,6 +1654,7 @@ mod tests {
     async fn readiness_reports_stderr_promptly_when_daemon_is_gone() {
         let temp_dir = TempDir::new().expect("temp dir");
         let daemon = Daemon {
+            instance: super::DaemonInstance::Standard,
             caller: super::Caller::LifecycleCommand,
             socket_path: temp_dir.path().join("app-server-control.sock"),
             pid_file: temp_dir.path().join("app-server.pid"),

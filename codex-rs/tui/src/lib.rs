@@ -507,6 +507,8 @@ async fn maybe_probe_default_daemon_socket(codex_home: &Path) -> Option<Absolute
     .await
     {
         Ok(Ok(_stream)) => {
+            // Discovery also serves archive and queue commands, which must never select the
+            // administrator daemon. Elevated sessions attach through the daemon lifecycle.
             #[cfg(windows)]
             _stream.ensure_non_elevated_peer().ok()?;
             Some(socket_path)

@@ -21,7 +21,10 @@ use tokio::process::Command;
 impl PidBackend {
     pub(super) async fn start_inner(&self, replacement: Option<PidRecord>) -> Result<Option<u32>> {
         #[cfg(windows)]
-        crate::backend::windows::ensure_not_elevated()?;
+        crate::backend::windows::ensure_launch_matches_instance(
+            &self.pid_file,
+            matches!(self.command_kind, PidCommandKind::AppServer { .. }),
+        )?;
         let parent = self
             .pid_file
             .parent()
@@ -164,10 +167,10 @@ impl PidBackend {
         {
             command.arg("--managed-daemon");
         } else if managed_app_server {
-            let codex_home = parent
+            let state_root = parent
                 .parent()
-                .context("daemon pid path has no Codex home")?;
-            let recovery_file = codex_app_server_transport::daemon_recovery_file_path(codex_home);
+                .context("daemon pid path has no state root")?;
+            let recovery_file = codex_app_server_transport::daemon_recovery_file_path(state_root);
             match fs::remove_file(&recovery_file).await {
                 Ok(()) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}

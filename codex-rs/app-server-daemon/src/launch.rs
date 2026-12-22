@@ -33,8 +33,6 @@ async fn start_with_saved_features(
     caller: Caller,
 ) -> Result<LifecycleOutput, StartError> {
     ensure_supported_platform().map_err(StartError::at("preflight"))?;
-    #[cfg(windows)]
-    crate::backend::windows::ensure_not_elevated().map_err(StartError::at("preflight"))?;
     let mut daemon = Daemon::from_environment().map_err(StartError::at("environment"))?;
     daemon.caller = caller;
     let _operation_lock = daemon
@@ -58,8 +56,6 @@ async fn start_with_saved_features(
 /// then verify effective server compatibility after this operation completes.
 pub async fn restart_with_features(features: &BTreeMap<String, bool>) -> Result<LifecycleOutput> {
     ensure_supported_platform()?;
-    #[cfg(windows)]
-    crate::backend::windows::ensure_not_elevated()?;
     let daemon = Daemon::from_environment()?;
     let _operation_lock = daemon.acquire_operation_lock().await?;
     let selected = daemon.current_installation()?;

@@ -185,7 +185,7 @@ pub struct RemoteAppServerRequestHandle {
 enum SocketPeerPolicy {
     ExplicitEndpoint,
     #[cfg(windows)]
-    NonElevatedCurrentUser,
+    SameSession,
 }
 
 impl RemoteAppServerClient {
@@ -194,7 +194,8 @@ impl RemoteAppServerClient {
     }
 
     /// Connects to an implicitly discovered Windows daemon, verifying its peer
-    /// token before the WebSocket handshake or any session requests.
+    /// token before the WebSocket handshake or any session requests. The daemon must
+    /// share this process's user, logon, desktop session and elevation.
     #[cfg(windows)]
     pub async fn connect_local_daemon(args: RemoteAppServerConnectArgs) -> IoResult<Self> {
         if !matches!(args.endpoint, RemoteAppServerEndpoint::UnixSocket { .. }) {
@@ -203,7 +204,7 @@ impl RemoteAppServerClient {
                 "local daemon requires a Unix socket",
             ));
         }
-        Self::connect_with_policy(args, SocketPeerPolicy::NonElevatedCurrentUser).await
+        Self::connect_with_policy(args, SocketPeerPolicy::SameSession).await
     }
 
     async fn connect_with_policy(
@@ -842,7 +843,7 @@ async fn connect_unix_socket_endpoint(
     match peer_policy {
         SocketPeerPolicy::ExplicitEndpoint => {}
         #[cfg(windows)]
-        SocketPeerPolicy::NonElevatedCurrentUser => stream.ensure_non_elevated_peer()?,
+        SocketPeerPolicy::SameSession => stream.ensure_same_session_peer()?,
     }
     let websocket_config = remote_websocket_config();
     let stream = timeout(
