@@ -135,8 +135,21 @@ private memory on 2026-12-23:
 
 Real MCP servers are larger, so sharing them saves more, but only servers that support
 protocol 2026-07-28 are shared, and only between sessions with the same working directory
-unless the server sets `cwd`. Before installing the first launcher, measure a release build
-with the real MCP settings.
+unless the server sets `cwd`.
+
+Five sessions in five different projects, debug build, four real MCP servers (desktop
+control, code index, sequential thinking, Git), one run each on 2026-12-23. These are
+app-server processes without a TUI, a model turn or a tool call. "One process" is a single
+app-server with five threads, so it measures sharing, not the daemon's own startup:
+
+| | default MCP settings | trimmed MCP settings |
+| --- | --- | --- |
+| five processes | 6,280 MiB | 1,898 MiB |
+| one process | 6,123 MiB | not measured |
+| one process, `cwd` set on the desktop server | 3,576 MiB | 1,122 MiB |
+
+So sharing needs `cwd` on servers that do not depend on the project directory. Do not set it
+on servers that do. Use `private_connection = true` for servers that keep per-session state.
 
 Build with `cargo build --locked -p codex-cli --bin codex`, then from an elevated
 terminal use `codex app-server daemon start`, `version` and `stop`. `cargo test` runs

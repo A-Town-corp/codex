@@ -4,9 +4,9 @@
 
 - Verify the local control socket with real clients of opposite elevation.
   A Windows socket denial before accept does not exercise the application check.
-- Before installing the router launcher: benchmark five sessions of a release build with the
-  real MCP settings, against trimmed MCP settings without a daemon, and answer one approval
-  in the installed dock.
+- Before installing the router launcher: get an independent security review of the daemon
+  changes (the planned one did not run), repeat the README's five-session benchmark with
+  real terminals on a release build, and answer one approval in the installed dock.
 
 ## Next
 
