@@ -56,7 +56,13 @@ Push-Location -LiteralPath $rustRoot
 try {
     Write-Output 'Checking footer tests and Rust formatting'
     Invoke-Checked 'just' @('test', '-p', 'codex-tui', '--lib', '-E', 'test(local_token_cost) | test(status_line) | test(status_surface_preview) | test(status_surface::tests) | test(remaining_quota_dock) | test(retained_reply)')
-    Invoke-Checked 'cargo' @('fmt', '--all', '--check')
+    # One rustfmt command for the whole workspace can exceed the Windows command-line limit.
+    $metadata = Invoke-Checked 'cargo' @('metadata', '--locked', '--no-deps', '--format-version', '1') | ConvertFrom-Json
+    $packages = @($metadata.packages.name)
+    for ($first = 0; $first -lt $packages.Count; $first += 50) {
+        $last = [Math]::Min($first + 49, $packages.Count - 1)
+        Invoke-Checked 'cargo' (@('fmt', '--check') + @($packages[$first..$last] | ForEach-Object { '-p', $_ }))
+    }
     $launcherSource = Join-Path $PSScriptRoot 'codex_no_daemon_launcher.rs'
     $launcherTests = Join-Path $PSScriptRoot 'codex_no_daemon_launcher_tests.rs'
     $launcherFixture = Join-Path $PSScriptRoot 'codex_launcher_fixture.rs'
