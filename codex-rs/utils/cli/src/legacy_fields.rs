@@ -218,7 +218,7 @@ pub(super) fn fields(path: &str) -> &'static str {
         "mcp_enterprise_managed_auth.idp" => "client_id client_secret issuer token_endpoint_auth_method",
         "mcp_servers.*" => "args auth bearer_token bearer_token_env_var command cwd default_tools_approval_mode disabled_tools
             enabled enabled_tools env env_http_headers env_vars environment_id http_headers http_headers_helper
-            http_headers_helper_env_vars name oauth oauth_resource omit_tools_from required scopes
+            http_headers_helper_env_vars name oauth oauth_resource omit_tools_from private_connection required scopes
             startup_readiness startup_timeout_ms startup_timeout_sec supports_parallel_tool_calls
             tool_input_schema_max_bytes tool_timeout_sec tools url",
         "mcp_servers.*.env_vars" => "name source",

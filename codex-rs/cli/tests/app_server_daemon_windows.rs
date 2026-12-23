@@ -313,7 +313,7 @@ struct Terminal {
 }
 
 impl Terminal {
-    async fn open(state: &ElevatedState, cwd: &Path, args: &[&str]) -> Result<Self> {
+    async fn open(state: &ElevatedState, cwd: &Path, pane: &str, args: &[&str]) -> Result<Self> {
         let mut env: HashMap<String, String> = std::env::vars().collect();
         for key in [
             "CODEX_EXEC_SERVER_URL",
@@ -329,6 +329,7 @@ impl Terminal {
                 ("CODEX_SQLITE_HOME", state.home.to_string_lossy().as_ref()),
                 ("NO_PROXY", "127.0.0.1,localhost"),
                 ("TERM", "xterm-256color"),
+                ("PANE_NAME", pane),
             ]
             .map(|(key, value)| (key.to_string(), value.to_string())),
         );
@@ -516,7 +517,38 @@ impl SharedHome {
     }
 
     async fn open(&self, args: &[&str]) -> Result<Terminal> {
-        Terminal::open(&self.state, &self.project, args).await
+        self.open_pane("unnamed", args).await
+    }
+
+    async fn open_pane(&self, pane: &str, args: &[&str]) -> Result<Terminal> {
+        Terminal::open(&self.state, &self.project, pane, args).await
+    }
+
+    /// Makes the model answer the turn containing `prompt` with one shell command.
+    async fn run_on(&self, prompt: &'static str, command: &str) {
+        let arguments = serde_json::json!({ "cmd": command, "yield_time_ms": 10_000 });
+        let call = core_test_support::responses::ev_function_call(
+            prompt,
+            "exec_command",
+            &arguments.to_string(),
+        );
+        Mock::given(wiremock::matchers::method("POST"))
+            .and(move |request: &wiremock::Request| {
+                let body = String::from_utf8_lossy(&request.body);
+                body.contains(prompt) && !body.contains("function_call_output")
+            })
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(core_test_support::responses::sse(vec![
+                        core_test_support::responses::ev_response_created(prompt),
+                        call,
+                        core_test_support::responses::ev_completed(prompt),
+                    ])),
+            )
+            .with_priority(1)
+            .mount(&self.server)
+            .await;
     }
 
     /// Waits until the model received a turn containing `prompt`.
@@ -614,6 +646,64 @@ async fn elevated_terminals_share_one_daemon_and_worker_until_the_last_one_exits
         Ok(parents_of(&home.worker)?.is_empty().then_some(()))
     })
     .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn elevated_terminals_keep_their_environment_and_leave_no_command_behind() -> Result<()> {
+    if !codex_app_server_daemon::is_elevated()? {
+        eprintln!("requires an elevated Windows runner");
+        return Ok(());
+    }
+    let home = SharedHome::new().await?;
+    let show = "Write-Output \"pane-$env:PANE_NAME-end\"";
+    home.run_on("first-prompt", show).await;
+    home.run_on("second-prompt", show).await;
+    let started = home.project.join("command.pid");
+    home.run_on(
+        "endless-prompt",
+        &format!(
+            "Set-Content -LiteralPath '{}' -Value $PID; Start-Sleep -Seconds 600",
+            started.display()
+        ),
+    )
+    .await;
+
+    let full_access = ["--sandbox", "danger-full-access"];
+    let open = async |pane: &str, prompt: &str| {
+        home.open_pane(pane, &[full_access[0], full_access[1], prompt])
+            .await
+    };
+    let first = open("first", "first-prompt").await?;
+    home.served(&first, "pane-first-end").await?;
+    let second = open("second", "second-prompt").await?;
+    home.served(&second, "pane-second-end").await?;
+    let daemon = home.daemon_pid().context("no daemon was started")?;
+
+    let third = open("third", "endless-prompt").await?;
+    let command = eventually("the command to start", LIMIT, async || {
+        Ok(std::fs::read_to_string(&started)
+            .ok()
+            .and_then(|pid| pid.trim().parse::<u32>().ok()))
+    })
+    .await
+    .with_context(|| third.output())?;
+    third.session.terminate();
+    eventually("the command to stop", Duration::from_secs(40), async || {
+        let found = Command::new("tasklist.exe")
+            .args(["/NH", "/FI", &format!("PID eq {command}")])
+            .output()?;
+        ensure!(found.status.success(), "tasklist failed");
+        let running = String::from_utf8_lossy(&found.stdout).contains(&command.to_string());
+        Ok((!running).then_some(()))
+    })
+    .await?;
+
+    // The other terminals keep their daemon.
+    second.enter("later-prompt").await?;
+    home.served(&second, "later-prompt").await?;
+    assert_eq!(home.daemon_pid(), Some(daemon));
+    first.quit().await?;
+    second.quit().await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

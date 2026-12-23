@@ -117,7 +117,8 @@ async fn subscription_grace_restarts_when_the_last_observer_leaves() -> Result<(
         .expect("install child");
     let (_status, status) = watch::channel(ThreadStatus::Idle);
     let delay = Duration::from_secs(/*secs*/ 60);
-    let mut unload = UnloadingState::new(delay, subscribers, status);
+    let mut unload =
+        UnloadingState::new(delay, subscribers, status, /*unattended_limit*/ None);
     assert!(unload.unloading_target().is_none());
 
     manager.remove_connection(owner).await;
@@ -236,6 +237,203 @@ async fn cancelled_command_approval_reaches_the_current_subscriber() -> Result<(
     })
     .await??;
     assert_eq!(recipient, resumed);
+    Ok(())
+}
+
+#[test_case(true; "limited")]
+#[test_case(false; "unlimited")]
+#[tokio::test]
+async fn an_unattended_approval_stops_only_with_a_limit(limited: bool) -> Result<()> {
+    use codex_config::Constrained;
+    use codex_core::TurnInputRequest;
+    use codex_protocol::config_types::ApprovalsReviewer;
+    use codex_protocol::protocol::AskForApproval;
+
+    let server = responses::start_mock_server().await;
+    responses::mount_sse_once(
+        &server,
+        responses::sse(vec![
+            responses::ev_response_created("approval"),
+            responses::ev_function_call(
+                "pending-command",
+                "exec_command",
+                r#"{"cmd":"git status"}"#,
+            ),
+            responses::ev_completed("approval"),
+        ]),
+    )
+    .await;
+    let test = test_codex()
+        .with_config(|config| {
+            config.permissions.approval_policy =
+                Constrained::allow_any(AskForApproval::UnlessTrusted);
+            config.approvals_reviewer = ApprovalsReviewer::User;
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    let thread_id = test.session_configured.thread_id;
+    let (processor, mut messages) = test_processor(&test).await?;
+    let limit = Duration::from_millis(500);
+    if limited {
+        processor.thread_state_manager.limit_unattended_work(limit);
+    }
+    let (owner, viewer) = (ConnectionId(1), ConnectionId(2));
+    for client in [owner, viewer] {
+        processor
+            .connection_initialized(client, ConnectionCapabilities::default())
+            .await;
+    }
+    processor
+        .try_attach_thread_listener(thread_id, test.codex.clone(), vec![owner, viewer])
+        .await;
+    test.codex
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "check git status".into(),
+            text_elements: Vec::new(),
+        }]))
+        .await?;
+    while !matches!(
+        messages.recv().await.context("outgoing channel closed")?,
+        OutgoingEnvelope::ToConnection {
+            message: OutgoingMessage::Request(_),
+            ..
+        }
+    ) {}
+    // Keep the bounded channel from blocking the listener.
+    tokio::spawn(async move { while messages.recv().await.is_some() {} });
+    let pending = || processor.outgoing.pending_requests_for_thread(thread_id);
+
+    // One remaining client keeps the turn and its approval.
+    processor.connection_closed(owner).await;
+    tokio::time::sleep(limit * 2).await;
+    assert!(test.codex.has_active_turn().await);
+    assert_eq!(pending().await.len(), 1);
+
+    processor.connection_closed(viewer).await;
+    if limited {
+        tokio::time::timeout(
+            Duration::from_secs(/*secs*/ 20),
+            test.codex.wait_until_terminated(),
+        )
+        .await
+        .context("the unattended turn kept running")?;
+        assert_eq!(pending().await, Vec::new());
+    } else {
+        tokio::time::sleep(limit * 2).await;
+        assert!(test.codex.has_active_turn().await);
+        assert_eq!(pending().await.len(), 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_agent_asks_only_its_own_client_and_stops_when_that_client_leaves() -> Result<()> {
+    use codex_config::Constrained;
+    use codex_core::TurnInputRequest;
+    use codex_features::Feature;
+    use codex_protocol::config_types::ApprovalsReviewer;
+    use codex_protocol::protocol::AskForApproval;
+
+    let server = responses::start_mock_server().await;
+    let call = |id: &str, item| {
+        responses::sse(vec![
+            responses::ev_response_created(id),
+            item,
+            responses::ev_completed(id),
+        ])
+    };
+    let spawn = responses::ev_function_call_with_namespace(
+        "spawn-worker",
+        "collaboration",
+        "spawn_agent",
+        r#"{"task_name":"worker","message":"check git status","fork_turns":"none"}"#,
+    );
+    let command =
+        responses::ev_function_call("pending-command", "exec_command", r#"{"cmd":"git status"}"#);
+    let is_worker = |request: &wiremock::Request| {
+        !String::from_utf8_lossy(&request.body).contains("root-only prompt")
+    };
+    responses::mount_sse_once(&server, call("spawn", spawn)).await;
+    responses::mount_sse_once_match(&server, is_worker, call("worker", command)).await;
+    responses::mount_sse_once(
+        &server,
+        call("done", responses::ev_assistant_message("done", "Done.")),
+    )
+    .await;
+    let test = test_codex()
+        .with_config(|config| {
+            config.permissions.approval_policy =
+                Constrained::allow_any(AskForApproval::UnlessTrusted);
+            config.approvals_reviewer = ApprovalsReviewer::User;
+            for (feature, enabled) in [
+                (Feature::MultiAgentV2, true),
+                (Feature::CodeMode, false),
+                (Feature::CodeModeOnly, false),
+            ] {
+                config
+                    .features
+                    .set_enabled(feature, enabled)
+                    .expect("test config should allow feature update");
+            }
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    let root = test.session_configured.thread_id;
+    let (processor, mut messages) = test_processor(&test).await?;
+    processor
+        .thread_state_manager
+        .limit_unattended_work(Duration::from_millis(500));
+    let (owner, other) = (ConnectionId(1), ConnectionId(2));
+    for client in [owner, other] {
+        processor
+            .connection_initialized(client, ConnectionCapabilities::default())
+            .await;
+    }
+    processor
+        .try_attach_thread_listener(root, test.codex.clone(), vec![owner])
+        .await;
+    let mut created = test.thread_manager.subscribe_thread_created();
+    test.codex
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "root-only prompt".into(),
+            text_elements: Vec::new(),
+        }]))
+        .await?;
+    // Keep the bounded channel from blocking the listeners.
+    let (asked_tx, mut asked_rx) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Some(message) = messages.recv().await {
+            if let OutgoingEnvelope::ToConnection {
+                connection_id,
+                message: OutgoingMessage::Request(_),
+                ..
+            } = message
+            {
+                let _ = asked_tx.send(connection_id);
+            }
+        }
+    });
+    let limit = Duration::from_secs(/*secs*/ 20);
+    let child = tokio::time::timeout(limit, created.recv()).await??;
+    let runtime = test.thread_manager.get_thread(child).await?;
+    processor
+        .try_attach_thread_listener(child, runtime.clone(), vec![owner, other])
+        .await;
+    assert_eq!(
+        tokio::time::timeout(limit, asked_rx.recv()).await?,
+        Some(owner)
+    );
+    assert!(runtime.has_active_turn().await);
+
+    processor.connection_closed(owner).await;
+    tokio::time::timeout(limit, runtime.wait_until_terminated())
+        .await
+        .context("the agent kept running for another client")?;
+    assert_eq!(
+        processor.outgoing.pending_requests_for_thread(child).await,
+        Vec::new()
+    );
+    assert!(asked_rx.try_recv().is_err());
     Ok(())
 }
 

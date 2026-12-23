@@ -71,13 +71,16 @@ pub fn scrub_non_inheritable_env_vars(command: &mut std::process::Command) {
     }
 }
 
-/// Construct a shell environment from the supplied process environment and
-/// shell-environment policy.
+/// Construct a shell environment from the policy's client environment, or this
+/// process's own without one, and the shell-environment policy.
 pub fn create_env(
     policy: &ShellEnvironmentPolicy,
     thread_id: Option<&str>,
 ) -> HashMap<String, String> {
-    create_env_from_vars(std::env::vars(), policy, thread_id)
+    match &policy.client_environment {
+        Some(environment) => create_env_from_vars(environment.0.clone(), policy, thread_id),
+        None => create_env_from_vars(std::env::vars(), policy, thread_id),
+    }
 }
 
 pub fn create_env_from_vars<I>(

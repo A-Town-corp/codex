@@ -176,6 +176,9 @@ pub use crate::transport::take_remote_control_disabled_env;
 pub use crate::transport::verified_local_daemon_socket;
 
 const LOG_FORMAT_ENV_VAR: &str = "LOG_FORMAT";
+/// How long the administrator daemon keeps a thread working after its last terminal closed.
+/// Long enough to reconnect, too short to leave privileged work running unattended.
+const UNATTENDED_ADMINISTRATOR_WORK_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
 const OTEL_SERVICE_NAME: &str = "codex-app-server";
 #[cfg(debug_assertions)]
 const TEST_USER_CONFIG_FILE_ENV_VAR: &str = "CODEX_APP_SERVER_TEST_USER_CONFIG_FILE";
@@ -1104,6 +1107,9 @@ pub async fn run_main_with_transport_options(
             .then_some(plugin_startup_config),
         });
         processor.remote_control_processor.daemon_settings_file = daemon_settings_file;
+        if administrator_daemon {
+            processor.limit_unattended_work(UNATTENDED_ADMINISTRATOR_WORK_LIMIT);
+        }
         let processor = Arc::new(processor);
         let mut thread_created_rx = processor.thread_created_receiver();
         let mut running_turn_count_rx = processor.subscribe_running_assistant_turn_count();

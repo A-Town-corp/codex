@@ -38,7 +38,9 @@ use std::collections::HashSet;
 use std::collections::hash_map::Entry;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
+use std::sync::OnceLock;
 use std::sync::Weak;
+use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
@@ -671,6 +673,8 @@ pub(crate) struct ThreadStateManager {
     // enqueue work on the active per-thread listener.
     listener_commands:
         Arc<StdMutex<HashMap<ThreadId, mpsc::UnboundedSender<ThreadListenerCommand>>>>,
+    // Set once by a server whose work must not continue after its last client leaves.
+    unattended_limit: Arc<OnceLock<Duration>>,
 }
 
 /// A listener's state, which may not have been published to the manager yet.
@@ -731,6 +735,18 @@ impl ThreadStateManager {
 
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    /// Stops a thread once no client has owned it for `limit`, even during a turn or while an
+    /// approval is pending. New agents then attach only to the clients that opened one of their
+    /// ancestors, so other clients neither see their requests nor keep them running.
+    /// Applies to listeners started afterwards.
+    pub(crate) fn limit_unattended_work(&self, limit: Duration) {
+        self.unattended_limit.get_or_init(|| limit);
+    }
+
+    pub(crate) fn unattended_limit(&self) -> Option<Duration> {
+        self.unattended_limit.get().copied()
     }
 
     pub(crate) async fn connection_initialized(
@@ -1024,6 +1040,7 @@ impl ThreadStateManager {
                 };
                 (id, owners)
             })
+            .filter(|(_, owners)| !owners.is_empty() || self.unattended_limit().is_none())
             .collect();
         let slot = threads.entry(thread_id);
         match (&slot, candidate) {

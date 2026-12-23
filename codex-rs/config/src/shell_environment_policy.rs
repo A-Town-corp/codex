@@ -164,6 +164,7 @@ impl From<ShellEnvironmentPolicyToml> for ShellEnvironmentPolicy {
                 .map(|pattern| EnvironmentVariablePattern::new_case_insensitive(&pattern))
                 .collect(),
             use_profile: toml.experimental_use_profile.unwrap_or(false),
+            client_environment: None,
         }
     }
 }

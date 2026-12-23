@@ -45,6 +45,8 @@ pub use codex_app_server_client::resolve_remote_addr;
 pub use codex_app_server_client::resolve_remote_endpoint;
 use codex_app_server_protocol::Account as AppServerAccount;
 use codex_app_server_protocol::AskForApproval;
+#[cfg(windows)]
+use codex_app_server_protocol::ClientEnvironment;
 use codex_app_server_protocol::ConfigWarningNotification;
 use codex_app_server_protocol::GetAccountResponse;
 use codex_app_server_protocol::Thread as AppServerThread;
@@ -435,6 +437,13 @@ impl AppServerTarget {
             )
         {
             daemon.prefer_search_mcp();
+        }
+        // Several terminals share the daemon, so each thread brings its own environment.
+        #[cfg(windows)]
+        if matches!(self, Self::LocalDaemon { .. })
+            && let AppServerClient::Remote(daemon) = &mut client
+        {
+            daemon.send_client_environment(ClientEnvironment::from_process());
         }
         Ok(client)
     }

@@ -18,6 +18,65 @@ use std::process::Stdio;
 use tokio::fs;
 use tokio::process::Command;
 
+/// Whether `name` describes the terminal pane, virtual environment or agent session that
+/// happened to start the daemon. Every other pane would otherwise see it as its own.
+/// Clients send these with their threads instead.
+#[cfg(windows)]
+fn is_pane_variable(name: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "HERDR_",
+        "WT_",
+        "TMUX",
+        "ZELLIJ",
+        "WEZTERM_",
+        "KITTY_",
+        "ALACRITTY_",
+        "ITERM_",
+        "VIRTUAL_ENV",
+        "CONDA_PREFIX",
+    ];
+    const NAMES: &[&str] = &[
+        "STY",
+        "TERM_SESSION_ID",
+        "CONDA_DEFAULT_ENV",
+        "CONDA_PROMPT_MODIFIER",
+        "CONDA_SHLVL",
+        "CLAUDECODE",
+        "CLAUDE_CODE_ENTRYPOINT",
+        "CLAUDE_CODE_SESSION_ID",
+        "CLAUDE_PROJECT_DIR",
+        "CODEX_PERMISSION_PROFILE",
+        "CODEX_SESSION_ID",
+        "CODEX_THREAD_ID",
+        "CODEX_TOOL_CALL_ID",
+    ];
+    let name = name.to_ascii_uppercase();
+    NAMES.contains(&name.as_str()) || PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn daemon_drops_only_pane_variables() {
+    for name in [
+        "HERDR_ENV",
+        "herdr_pane_id",
+        "WT_SESSION",
+        "VIRTUAL_ENV",
+        "CODEX_THREAD_ID",
+    ] {
+        assert!(is_pane_variable(name), "{name}");
+    }
+    for name in [
+        "PATH",
+        "CODEX_HOME",
+        "OPENAI_API_KEY",
+        "HTTPS_PROXY",
+        "SystemRoot",
+    ] {
+        assert!(!is_pane_variable(name), "{name}");
+    }
+}
+
 impl PidBackend {
     pub(super) async fn start_inner(&self, replacement: Option<PidRecord>) -> Result<Option<u32>> {
         #[cfg(windows)]
@@ -147,6 +206,12 @@ impl PidBackend {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::from(stderr_log.into_std().await));
+        #[cfg(windows)]
+        for (name, _) in std::env::vars_os() {
+            if name.to_str().is_some_and(is_pane_variable) {
+                command.env_remove(name);
+            }
+        }
         // Older or pinned managed binaries may predate this optional startup flag.
         let managed_app_server =
             matches!(self.command_kind, super::PidCommandKind::AppServer { .. });

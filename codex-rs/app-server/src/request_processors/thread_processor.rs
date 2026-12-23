@@ -198,8 +198,16 @@ fn collect_resume_override_mismatches(
     request: &ThreadResumeParams,
     config_snapshot: &ThreadConfigSnapshot,
     selected_service_tier: Option<&str>,
+    active_client_environment: Option<&ClientEnvironment>,
 ) -> Result<Vec<String>, JSONRPCErrorError> {
     let mut mismatch_details = Vec::new();
+
+    // Never name the variables: these details are logged.
+    if request.client_environment.is_some()
+        && request.client_environment.as_ref() != active_client_environment
+    {
+        mismatch_details.push("clientEnvironment differs from the active one".to_string());
+    }
 
     if let Some(requested_model) = request.model.as_deref()
         && requested_model != config_snapshot.model
@@ -1422,6 +1430,7 @@ impl ThreadRequestProcessor {
     ) -> Result<(), JSONRPCErrorError> {
         let ThreadStartParams {
             use_search_mcp,
+            client_environment,
             model,
             model_provider,
             allow_provider_model_fallback,
@@ -1516,6 +1525,7 @@ impl ThreadRequestProcessor {
             personality,
         );
         typesafe_overrides.use_search_mcp = use_search_mcp;
+        typesafe_overrides.client_environment = client_environment;
         typesafe_overrides.ephemeral = ephemeral;
         let listener_task_context = self.listener_task_context();
         let request_trace = request_context.request_trace();
@@ -4184,6 +4194,10 @@ impl ThreadRequestProcessor {
             .await;
     }
 
+    pub(crate) fn limit_unattended_work(&self, limit: Duration) {
+        self.thread_state_manager.limit_unattended_work(limit);
+    }
+
     pub(crate) async fn connection_closed(&self, connection_id: ConnectionId) {
         let thread_ids = self
             .thread_state_manager
@@ -4298,6 +4312,7 @@ impl ThreadRequestProcessor {
 
         let ThreadResumeParams {
             use_search_mcp,
+            client_environment,
             thread_id,
             history,
             path,
@@ -4554,6 +4569,7 @@ impl ThreadRequestProcessor {
             personality,
         );
         typesafe_overrides.use_search_mcp = use_search_mcp;
+        typesafe_overrides.client_environment = client_environment;
         if typesafe_overrides.approval_policy.is_none()
             && let Some(value) = request_overrides
                 .as_mut()
@@ -5063,6 +5079,13 @@ impl ThreadRequestProcessor {
                 params,
                 &config_snapshot,
                 selected_service_tier.as_deref(),
+                existing_thread
+                    .config()
+                    .await
+                    .permissions
+                    .shell_environment_policy
+                    .client_environment
+                    .as_ref(),
             )?;
             if !mismatch_details.is_empty() {
                 let has_subscribers = !self
@@ -5646,6 +5669,7 @@ impl ThreadRequestProcessor {
         }
         let ThreadForkParams {
             use_search_mcp,
+            client_environment,
             thread_id,
             experimental_prediction_mode,
             experimental_disable_prediction_mcp,
@@ -5892,6 +5916,7 @@ impl ThreadRequestProcessor {
             /*personality*/ None,
         );
         typesafe_overrides.use_search_mcp = use_search_mcp;
+        typesafe_overrides.client_environment = client_environment;
         typesafe_overrides.ephemeral = ephemeral.then_some(true);
         let restore_approval_policy = typesafe_overrides.approval_policy.is_none();
         let restore_approvals_reviewer = typesafe_overrides.approvals_reviewer.is_none()

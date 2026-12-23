@@ -242,6 +242,34 @@ pub enum ShellEnvironmentPolicyFilter {
 
 pub type EnvironmentVariablePattern = WildMatchPattern<'*', '?'>;
 
+/// The environment of the client that owns a thread. A server shared by several terminals
+/// uses it in place of its own. Its values can be secrets, so `Debug` shows only their number.
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq, Eq, JsonSchema, TS)]
+#[serde(transparent)]
+#[ts(export_to = "v2/")]
+pub struct ClientEnvironment(pub HashMap<String, String>);
+
+impl ClientEnvironment {
+    /// Captures this process's environment without the variables no command may inherit.
+    /// Skips values that are not Unicode, which the protocol cannot carry.
+    pub fn from_process() -> Self {
+        Self(
+            std::env::vars_os()
+                .filter_map(|(name, value)| {
+                    Some((name.into_string().ok()?, value.into_string().ok()?))
+                })
+                .filter(|(name, _)| !crate::shell_environment::is_non_inheritable_env_var(name))
+                .collect(),
+        )
+    }
+}
+
+impl fmt::Debug for ClientEnvironment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ClientEnvironment({} variables)", self.0.len())
+    }
+}
+
 /// Deriving the `env` based on this policy works as follows:
 /// 1. Create an initial map based on the `inherit` policy.
 /// 2. If `ignore_default_excludes` is false, filter the map using the default
@@ -269,6 +297,9 @@ pub struct ShellEnvironmentPolicy {
 
     /// If true, the shell profile will be used to run the command.
     pub use_profile: bool,
+
+    /// Environment that `inherit` starts from. `None` means this process's own.
+    pub client_environment: Option<ClientEnvironment>,
 }
 
 impl Default for ShellEnvironmentPolicy {
@@ -280,6 +311,7 @@ impl Default for ShellEnvironmentPolicy {
             r#set: HashMap::new(),
             include_only: Vec::new(),
             use_profile: false,
+            client_environment: None,
         }
     }
 }

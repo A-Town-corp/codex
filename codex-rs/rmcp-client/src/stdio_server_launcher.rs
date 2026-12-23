@@ -1114,6 +1114,7 @@ mod tests {
             &HashMap::new(),
         );
         let mut policy = ShellEnvironmentPolicy {
+            client_environment: None,
             inherit: exec_policy.inherit,
             ignore_default_excludes: exec_policy.ignore_default_excludes,
             exclude: exec_policy

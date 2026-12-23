@@ -215,7 +215,9 @@ pub(crate) struct ThreadScopedOutgoingMessageSender {
 }
 
 struct PendingCallbackEntry {
-    human_approval_recipients: HashSet<ConnectionId>,
+    /// Connections this request was delivered to, the only ones that may answer it.
+    /// `None` for a request broadcast to every connection.
+    recipients: Option<HashSet<ConnectionId>>,
     verification_owner: Option<ConnectionId>,
     verification_auth_revision: Option<u64>,
     verification_identity: Option<user_verification_auth::Identity>,
@@ -569,11 +571,7 @@ impl OutgoingMessageSender {
             request_id_to_callback.insert(
                 id,
                 PendingCallbackEntry {
-                    human_approval_recipients: if requires_human_approval(&request) {
-                        connection_ids.unwrap_or_default().iter().copied().collect()
-                    } else {
-                        HashSet::new()
-                    },
+                    recipients: connection_ids.map(|ids| ids.iter().copied().collect()),
                     verification_owner,
                     verification_auth_revision,
                     verification_identity: verification_identity.clone(),
@@ -692,8 +690,8 @@ impl OutgoingMessageSender {
                 if replay.disconnect.is_cancelled() {
                     return;
                 }
-                if approval {
-                    entry.human_approval_recipients.insert(connection_id);
+                if let Some(recipients) = &mut entry.recipients {
+                    recipients.insert(connection_id);
                 }
                 let (tx, receipt) = oneshot::channel();
                 permit.send(OutgoingEnvelope::ToConnection {
@@ -818,9 +816,15 @@ impl OutgoingMessageSender {
             .contains(&connection_id);
         let mut callbacks = self.request_id_to_callback.lock().await;
         let entry = callbacks.get(id)?;
-        if requires_human_approval(&entry.request)
-            && (!human_approval || !entry.human_approval_recipients.contains(&connection_id))
-        {
+        let delivered = entry
+            .recipients
+            .as_ref()
+            .is_none_or(|recipients| recipients.contains(&connection_id));
+        if !delivered || (requires_human_approval(&entry.request) && !human_approval) {
+            warn!(
+                ?connection_id,
+                "rejected an answer to {id:?} from a connection that did not receive it"
+            );
             return None;
         }
         if let Some(owner) = entry.verification_owner {
@@ -1900,6 +1904,72 @@ mod tests {
             .expect("wait should not time out")
             .expect("waiter should receive a callback");
         assert_eq!(result, Err(error));
+    }
+
+    #[tokio::test]
+    async fn only_connections_that_received_a_request_can_answer_it() {
+        let (tx, _rx) = mpsc::channel::<OutgoingEnvelope>(16);
+        let outgoing = Arc::new(OutgoingMessageSender::new(
+            tx,
+            codex_analytics::AnalyticsEventsClient::disabled(),
+        ));
+        let thread_id = ThreadId::new();
+        let thread_outgoing = ThreadScopedOutgoingMessageSender::new(
+            outgoing.clone(),
+            vec![ConnectionId(1)],
+            thread_id,
+        );
+        let other = ConnectionId(2);
+        let approval = || {
+            ServerRequestPayload::FileChangeRequestApproval(FileChangeRequestApprovalParams {
+                thread_id: thread_id.to_string(),
+                turn_id: "turn-1".to_string(),
+                item_id: "call-1".to_string(),
+                started_at_ms: 0,
+                reason: None,
+                grant_root: None,
+            })
+        };
+        let input = ServerRequestPayload::ToolRequestUserInput(ToolRequestUserInputParams {
+            thread_id: thread_id.to_string(),
+            turn_id: "turn-1".to_string(),
+            item_id: "call-2".to_string(),
+            questions: vec![],
+            is_blocking: true,
+            auto_resolution_ms: None,
+        });
+        let answer = json!({ "decision": "accept" });
+
+        for payload in [approval(), input] {
+            let (id, mut waiter) = thread_outgoing.send_request(payload).await;
+            outgoing
+                .notify_client_response(other, id.clone(), answer.clone())
+                .await;
+            outgoing
+                .notify_client_error(other, id.clone(), internal_error("not mine"))
+                .await;
+            assert!(waiter.try_recv().is_err(), "another connection answered");
+            assert_eq!(
+                outgoing.pending_requests_for_thread(thread_id).await.len(),
+                1
+            );
+            outgoing
+                .notify_client_response(ConnectionId(1), id, answer.clone())
+                .await;
+            assert_eq!(waiter.await.expect("answered"), Ok(answer.clone()));
+        }
+
+        // Resuming the thread delivers its pending request, so that connection may answer it.
+        let (id, waiter) = thread_outgoing.send_request(approval()).await;
+        outgoing.connection_initialized(other).await;
+        let pending = outgoing.pending_requests_for_thread(thread_id).await;
+        // The router never reports the write here, so the replay itself stays waiting.
+        let replay = outgoing.replay_requests_to_connection(other, pending);
+        assert!(timeout(Duration::from_millis(50), replay).await.is_err());
+        outgoing
+            .notify_client_response(other, id, answer.clone())
+            .await;
+        assert_eq!(waiter.await.expect("answered"), Ok(answer));
     }
 
     #[tokio::test]

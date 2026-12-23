@@ -225,6 +225,7 @@ pub(crate) struct McpServerConnectionIdentity {
     client_mcp_extensions: ClientMcpExtensions,
     agent_plugin: bool,
     requires_read_only_mcp_tools: bool,
+    private_connection: bool,
 }
 
 impl McpServerConnectionIdentity {
@@ -364,6 +365,7 @@ impl McpServerConnectionIdentity {
             client_mcp_extensions,
             agent_plugin: server.is_agent_plugin(),
             requires_read_only_mcp_tools: server.requires_read_only_mcp_tools(),
+            private_connection: config.private_connection,
         }
     }
 
@@ -414,6 +416,7 @@ impl McpServerConnectionIdentity {
             && self.client_mcp_extensions == other.client_mcp_extensions
             && self.agent_plugin == other.agent_plugin
             && self.requires_read_only_mcp_tools == other.requires_read_only_mcp_tools
+            && self.private_connection == other.private_connection
     }
 
     /// A status request can select a different OAuth store than the live connection.

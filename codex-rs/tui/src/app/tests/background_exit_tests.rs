@@ -469,6 +469,29 @@ async fn daemon_ctrl_c_shows_background_exit_menu_and_escape_dismisses_it() -> R
     Ok(())
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn elevated_daemon_does_not_offer_to_run_in_background() -> Result<()> {
+    let (mut app, mut app_event_rx, mut op_rx) = make_test_app_with_channels().await;
+    prepare_running_local_daemon(&mut app)?;
+    let AppServerTarget::LocalDaemon { endpoint, .. } = &mut app.app_server_target else {
+        panic!("expected a local daemon");
+    };
+    let socket = codex_uds::elevated_state_base()?.join("daemon.sock");
+    *endpoint = crate::RemoteAppServerEndpoint::UnixSocket {
+        socket_path: socket.abs(),
+    };
+    let (mut app_server, mut tui) =
+        prepare_background_exit_test(&app, &mut app_event_rx, &mut op_rx).await?;
+
+    open_running_task_exit_menu(&mut app, &mut tui, &mut app_server).await;
+
+    let menu = render_bottom_popup(&app.chat_widget, /*width*/ 90);
+    assert!(menu.contains("Cancel task"), "{menu}");
+    assert!(!menu.contains("Run in background"), "{menu}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn cancel_task_interrupts_without_exiting() -> Result<()> {
     let (mut app, mut app_event_rx, mut op_rx) = make_test_app_with_channels().await;

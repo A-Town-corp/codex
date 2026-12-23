@@ -854,6 +854,7 @@ impl McpConnectionSet {
             let connection_pool = runtime_context.connection_pool.as_ref().filter(|_| {
                 // Sharing a signed-in helper requires tracking account changes.
                 discover_local_stdio
+                    && !configured_config.private_connection
                     && protocol_mode != McpProtocolMode::Legacy
                     && (auth.is_none() || auth_manager.is_some())
             });

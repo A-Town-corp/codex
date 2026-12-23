@@ -14,6 +14,7 @@ use std::collections::VecDeque;
 use std::io::Error as IoError;
 use std::io::ErrorKind;
 use std::io::Result as IoResult;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::AppServerEvent;
@@ -25,6 +26,7 @@ use crate::ZSTD_STREAM_PROTOCOL;
 use crate::decode_typed_response;
 use crate::remote_websocket::RemoteWebSocket;
 use crate::remote_websocket::WebSocketHandshake;
+use codex_app_server_protocol::ClientEnvironment;
 use codex_app_server_protocol::ClientInfo;
 use codex_app_server_protocol::ClientNotification;
 use codex_app_server_protocol::ClientRequest;
@@ -167,6 +169,7 @@ struct RemoteServerMetadata {
 
 pub struct RemoteAppServerClient {
     prefer_search_mcp: bool,
+    client_environment: Option<Arc<ClientEnvironment>>,
     command_tx: mpsc::Sender<RemoteClientCommand>,
     event_rx: mpsc::UnboundedReceiver<AppServerEvent>,
     pending_events: VecDeque<AppServerEvent>,
@@ -177,6 +180,7 @@ pub struct RemoteAppServerClient {
 #[derive(Clone)]
 pub struct RemoteAppServerRequestHandle {
     prefer_search_mcp: bool,
+    client_environment: Option<Arc<ClientEnvironment>>,
     command_tx: mpsc::Sender<RemoteClientCommand>,
     /// Operating system reported by the app-server that serves these requests.
     pub platform_os: Option<String>,
@@ -535,6 +539,7 @@ impl RemoteAppServerClient {
             command_tx,
             event_rx,
             prefer_search_mcp: false,
+            client_environment: None,
             pending_events: pending_events.into(),
             metadata,
             worker_handle: AbortOnDropHandle::new(worker_handle),
@@ -545,9 +550,16 @@ impl RemoteAppServerClient {
         self.prefer_search_mcp = true;
     }
 
+    /// Gives every thread started, resumed or forked here this terminal's environment.
+    /// Only for a server on this machine that runs as this user.
+    pub fn send_client_environment(&mut self, environment: ClientEnvironment) {
+        self.client_environment = Some(Arc::new(environment));
+    }
+
     pub fn request_handle(&self) -> RemoteAppServerRequestHandle {
         RemoteAppServerRequestHandle {
             prefer_search_mcp: self.prefer_search_mcp,
+            client_environment: self.client_environment.clone(),
             command_tx: self.command_tx.clone(),
             platform_os: self.metadata.platform_os.clone(),
         }
@@ -622,6 +634,7 @@ impl RemoteAppServerClient {
             pending_events: _pending_events,
             metadata: _,
             prefer_search_mcp: _,
+            client_environment: _,
             worker_handle,
         } = self;
         let mut worker_handle = worker_handle;
@@ -715,6 +728,10 @@ impl RemoteAppServerRequestHandle {
 
     pub fn prefers_search_mcp(&self) -> bool {
         self.prefer_search_mcp
+    }
+
+    pub fn client_environment(&self) -> Option<&ClientEnvironment> {
+        self.client_environment.as_deref()
     }
 
     pub async fn request(&self, request: ClientRequest) -> IoResult<RequestResult> {
@@ -1131,6 +1148,7 @@ mod tests {
             let worker_abort_handle = worker_handle.abort_handle();
             let client = RemoteAppServerClient {
                 prefer_search_mcp: false,
+                client_environment: None,
                 command_tx,
                 event_rx,
                 pending_events: VecDeque::new(),
@@ -1181,6 +1199,7 @@ mod tests {
         });
         let client = RemoteAppServerClient {
             prefer_search_mcp: false,
+            client_environment: None,
             command_tx,
             event_rx,
             pending_events: VecDeque::new(),

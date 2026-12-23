@@ -113,6 +113,7 @@ mod model_provider_list_tests;
 mod multi_agent_v2_developer_instructions;
 mod otel;
 mod output_schema;
+mod pane_independence;
 mod permission_profile_list;
 mod plan_item;
 mod plugin_install;

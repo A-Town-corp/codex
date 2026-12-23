@@ -630,6 +630,26 @@ fn serialize_round_trips_server_config_with_parallel_tool_calls() {
 }
 
 #[test]
+fn private_connection_is_opt_in_and_round_trips() {
+    let shared: McpServerConfig = toml::from_str(r#"command = "echo""#).expect("default");
+    assert!(!shared.private_connection);
+
+    let private: McpServerConfig = toml::from_str(
+        r#"
+            command = "echo"
+            private_connection = true
+        "#,
+    )
+    .expect("should deserialize private_connection");
+    assert!(private.private_connection);
+    let serialized = toml::to_string(&private).expect("should serialize MCP config");
+    assert_eq!(
+        toml::from_str::<McpServerConfig>(&serialized).expect("should deserialize it again"),
+        private
+    );
+}
+
+#[test]
 fn deserialize_rejects_command_and_url() {
     toml::from_str::<McpServerConfig>(
         r#"
@@ -773,6 +793,7 @@ trust_level = "trusted"
             required: false,
             startup_readiness: Default::default(),
             supports_parallel_tool_calls: false,
+            private_connection: false,
             tool_input_schema_max_bytes: None,
             omit_tools_from: None,
             disabled_reason: None,

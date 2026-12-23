@@ -117,6 +117,7 @@ use codex_prompts::ResolvedModelMessages;
 use codex_protocol::MemoryVersion;
 use codex_protocol::config_types::AltScreenMode;
 use codex_protocol::config_types::AutoCompactTokenLimitScope;
+use codex_protocol::config_types::ClientEnvironment;
 use codex_protocol::config_types::ForcedLoginMethod;
 use codex_protocol::config_types::Personality;
 use codex_protocol::config_types::ReasoningSummary;
@@ -2946,6 +2947,8 @@ pub struct ConfigOverrides {
     pub tools_web_search_request: Option<bool>,
     pub ephemeral: Option<bool>,
     pub use_search_mcp: Option<bool>,
+    /// Environment of the client that owns the session, for its commands and hooks.
+    pub client_environment: Option<ClientEnvironment>,
     pub bypass_hook_trust: Option<bool>,
     /// Additional directories that should be treated as writable roots for this session.
     pub additional_writable_roots: Vec<PathBuf>,
@@ -3769,6 +3772,7 @@ impl Config {
             tools_web_search_request: override_tools_web_search_request,
             ephemeral,
             use_search_mcp,
+            client_environment,
             bypass_hook_trust,
             additional_writable_roots,
             workspace_roots: workspace_roots_override,
@@ -4399,7 +4403,10 @@ impl Config {
             })?
             .clone();
 
-        let shell_environment_policy = ShellEnvironmentPolicy::from(cfg.shell_environment_policy);
+        let shell_environment_policy = ShellEnvironmentPolicy {
+            client_environment,
+            ..ShellEnvironmentPolicy::from(cfg.shell_environment_policy)
+        };
         let allow_login_shell = cfg.allow_login_shell.unwrap_or(true);
 
         let history = cfg.history.unwrap_or_default();

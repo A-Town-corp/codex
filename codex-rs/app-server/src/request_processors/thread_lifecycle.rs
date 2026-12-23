@@ -51,6 +51,10 @@ struct UnloadingState {
     relay_only: bool,
     thread_status_rx: watch::Receiver<ThreadStatus>,
     is_active: (bool, Instant),
+    // How long this thread may keep working without any client, and when to try again
+    // after a stop that has not finished.
+    unattended_limit: Option<Duration>,
+    unattended_retry: Option<Instant>,
 }
 
 impl UnloadingState {
@@ -58,6 +62,7 @@ impl UnloadingState {
         delay: Duration,
         subscribers: watch::Receiver<(SubscriptionState, Instant)>,
         thread_status_rx: watch::Receiver<ThreadStatus>,
+        unattended_limit: Option<Duration>,
     ) -> Self {
         let is_active = (
             matches!(*thread_status_rx.borrow(), ThreadStatus::Active { .. }),
@@ -69,10 +74,40 @@ impl UnloadingState {
             relay_only: false,
             thread_status_rx,
             is_active,
+            unattended_limit,
+            unattended_retry: None,
         }
     }
 
+    /// When to stop this thread whatever it is doing. New turns do not extend it, and a client
+    /// that merely observes it does not count as attending it.
+    fn unattended_target(&self) -> Option<Instant> {
+        let (state, since) = *self.subscribers.borrow();
+        if self.relay_only || state == SubscriptionState::Owned {
+            return None;
+        }
+        let target = since.checked_add(self.unattended_limit?)?;
+        Some(
+            self.unattended_retry
+                .map_or(target, |retry| target.max(retry)),
+        )
+    }
+
+    fn is_unattended(&self) -> bool {
+        self.unattended_target()
+            .is_some_and(|target| target <= Instant::now())
+    }
+
     fn unloading_target(&mut self) -> Option<(Instant, ThreadEvictionPolicy)> {
+        let idle = self.idle_target();
+        let Some(unattended) = self.unattended_target() else {
+            return idle;
+        };
+        let target = idle.map_or(unattended, |(idle, _)| idle.min(unattended));
+        Some((target, ThreadEvictionPolicy::Standard))
+    }
+
+    fn idle_target(&mut self) -> Option<(Instant, ThreadEvictionPolicy)> {
         let is_active = matches!(*self.thread_status_rx.borrow(), ThreadStatus::Active { .. });
         if self.is_active.0 != is_active {
             self.is_active = (is_active, Instant::now());
@@ -96,6 +131,7 @@ impl UnloadingState {
     }
 
     fn note_thread_activity_observed(&mut self) {
+        self.unattended_retry = Some(Instant::now() + Duration::from_secs(/*secs*/ 1));
         if !self.is_active.0 {
             // A zero delay still needs backoff when a live resource prevents eviction.
             let backoff = Duration::from_secs(/*secs*/ 1).saturating_sub(self.delay);
@@ -221,6 +257,10 @@ pub(super) async fn attach_created_thread_listener(
             continue;
         }
         if connection_ids.is_empty()
+            && listener_task_context
+                .thread_state_manager
+                .unattended_limit()
+                .is_none()
             && (!thread
                 .multi_agent_version()
                 .is_some_and(MultiAgentVersion::uses_v2_runtime)
@@ -381,9 +421,12 @@ async fn start_listener(
         // Child creation notifications run concurrently. Core already knows the ancestry
         // even when a nested parent's listener has not been installed yet.
         let mut ancestors = Vec::new();
+        let limits_unattended_work = listener_task_context
+            .thread_state_manager
+            .unattended_limit()
+            .is_some();
         let retention = if created
-            && is_v2_child
-            && !config_snapshot.ephemeral
+            && (is_v2_child && !config_snapshot.ephemeral || limits_unattended_work)
             && let Some(parent) = config_snapshot.parent_thread_id
         {
             ancestors.push(parent);
@@ -398,6 +441,17 @@ async fn start_listener(
                         ancestors.push(id);
                     }
                     ancestor = next;
+                }
+            }
+            if limits_unattended_work {
+                // Agents without a path are found through their loaded parents.
+                let mut next = parent;
+                while let Ok(thread) = listener_task_context.thread_manager.get_thread(next).await
+                    && let Some(ancestor) = thread.config_snapshot().await.parent_thread_id
+                    && !ancestors.contains(&ancestor)
+                {
+                    ancestors.push(ancestor);
+                    next = ancestor;
                 }
             }
             SubscriptionRetention::InheritFromAncestors(&ancestors)
@@ -520,7 +574,14 @@ async fn start_listener(
         (
             listener_command_rx,
             listener_generation,
-            UnloadingState::new(config.thread_unload_delay, subscribers, thread_status_rx),
+            UnloadingState::new(
+                config.thread_unload_delay,
+                subscribers,
+                thread_status_rx,
+                listener_task_context
+                    .thread_state_manager
+                    .unattended_limit(),
+            ),
             attached,
         )
     };
@@ -686,7 +747,18 @@ async fn start_listener(
                     if unloading_state.due_policy().is_none() {
                         continue;
                     }
-                    if matches!(conversation.agent_status().await, AgentStatus::Running) {
+                    let is_running = matches!(conversation.agent_status().await, AgentStatus::Running);
+                    if unloading_state.is_unattended() {
+                        info!("no client owns thread {conversation_id}; stopping its work");
+                        // Shutdown stops a root's turn. A child must be idle to be evicted.
+                        if is_v2_child && (is_running || conversation.has_active_turn().await) {
+                            if let Err(err) = conversation.submit(Op::Interrupt).await {
+                                warn!("failed to interrupt unattended thread {conversation_id}: {err}");
+                            }
+                            unloading_state.note_thread_activity_observed();
+                            continue;
+                        }
+                    } else if is_running {
                         unloading_state.note_thread_activity_observed();
                         continue;
                     }

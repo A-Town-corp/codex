@@ -35,6 +35,7 @@ use codex_config::ConfigLayerStack;
 use codex_plugin::ExecutorPluginHookSource;
 use codex_plugin::PluginHookSource;
 use codex_protocol::ThreadId;
+use codex_protocol::config_types::ClientEnvironment;
 use codex_protocol::protocol::HookCompletedEvent;
 use codex_protocol::protocol::HookEventName;
 use codex_protocol::protocol::HookExecutionMode;
@@ -56,6 +57,8 @@ pub struct HooksConfig {
     pub plugin_hook_load_warnings: Vec<String>,
     pub shell_program: Option<String>,
     pub shell_args: Vec<String>,
+    /// Environment for local hooks. `None` means this process's own.
+    pub client_environment: Option<ClientEnvironment>,
 }
 
 impl HooksConfig {
@@ -107,7 +110,14 @@ impl Hooks {
         mcp_executor: Arc<dyn HookMcpExecutor>,
     ) -> anyhow::Result<(Self, Receiver<codex_protocol::protocol::HookCompletedEvent>)> {
         let (result_sender, result_receiver) = async_channel::unbounded();
-        let environment = Arc::new(std::env::vars_os().collect());
+        let environment = Arc::new(match &config.client_environment {
+            Some(environment) => environment
+                .0
+                .iter()
+                .map(|(name, value)| (name.into(), value.into()))
+                .collect(),
+            None => std::env::vars_os().collect(),
+        });
         let hooks = Self::from_config(config, mcp_executor, Arc::clone(&environment), |shell| {
             CommandHookRuntime::new(shell, environment, thread_id, result_sender)
         });

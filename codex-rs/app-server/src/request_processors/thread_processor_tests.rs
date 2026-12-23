@@ -970,6 +970,7 @@ mod thread_processor_behavior_tests {
         let cwd = test_path_buf("/tmp").abs();
         let request = ThreadResumeParams {
             use_search_mcp: None,
+            client_environment: None,
             thread_id: "thread-1".to_string(),
             history: None,
             path: None,
@@ -1029,6 +1030,7 @@ mod thread_processor_behavior_tests {
                 &request,
                 &config_snapshot,
                 /* selected_service_tier */ Some("flex"),
+                /*active_client_environment*/ None,
             )
             .unwrap(),
             vec!["service_tier requested=Some(\"priority\") active=Some(\"flex\")".to_string()]

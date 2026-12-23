@@ -4856,6 +4856,11 @@
           },
           "type": "array"
         },
+        "private_connection": {
+          "default": null,
+          "description": "Give every thread its own connection to this server instead of sharing one between threads. Defaults to false.",
+          "type": "boolean"
+        },
         "required": {
           "default": null,
           "type": "boolean"

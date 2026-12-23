@@ -1695,7 +1695,14 @@ impl Session {
                 && config.features.enabled(Feature::UnifiedExec);
             let use_executor_shell_snapshots =
                 prefer_executor_shell_snapshots && !credential_broker_active;
+            // Snapshots capture this process's environment, not the owning client's.
+            let has_client_environment = config
+                .permissions
+                .shell_environment_policy
+                .client_environment
+                .is_some();
             let shell_snapshot = if config.features.enabled(Feature::ShellSnapshot)
+                && !has_client_environment
                 && (!use_executor_shell_snapshots || credential_broker_available)
             {
                 let snapshot_credential_broker = credential_broker_available.then(|| {

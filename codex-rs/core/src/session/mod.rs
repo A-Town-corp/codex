@@ -7065,6 +7065,11 @@ async fn build_hooks_config(
         config_layer_stack: Some(config.config_layer_stack.clone()),
         shell_program: hook_shell_program,
         shell_args: hook_shell_argv,
+        client_environment: config
+            .permissions
+            .shell_environment_policy
+            .client_environment
+            .clone(),
         ..Default::default()
     };
     if !hooks.managed_only {

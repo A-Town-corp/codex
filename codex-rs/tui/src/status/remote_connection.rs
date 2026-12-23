@@ -54,7 +54,7 @@ pub(crate) fn remote_connection_status_value(
 }
 
 /// Reads the daemon from the socket's administrator-only location, not from its name.
-fn is_elevated_daemon(app_server_target: &AppServerTarget) -> bool {
+pub(crate) fn is_elevated_daemon(app_server_target: &AppServerTarget) -> bool {
     #[cfg(windows)]
     if let AppServerTarget::LocalDaemon {
         endpoint: RemoteAppServerEndpoint::UnixSocket { socket_path },

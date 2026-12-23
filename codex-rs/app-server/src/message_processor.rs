@@ -848,6 +848,11 @@ impl MessageProcessor {
         Arc::downgrade(&self.thread_processor.thread_manager)
     }
 
+    /// Stops threads that no client is attached to, instead of letting them finish.
+    pub(crate) fn limit_unattended_work(&self, limit: std::time::Duration) {
+        self.thread_processor.limit_unattended_work(limit);
+    }
+
     pub(crate) async fn daemon_recovery_snapshot(
         &self,
     ) -> codex_app_server_transport::daemon_recovery::RecoverySnapshot {

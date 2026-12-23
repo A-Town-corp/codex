@@ -25,6 +25,7 @@ use crate::TS;
 use codex_experimental_api_macros::ExperimentalApi;
 pub use codex_protocol::capabilities::CapabilityRootLocation;
 pub use codex_protocol::capabilities::SelectedCapabilityRoot;
+pub use codex_protocol::config_types::ClientEnvironment;
 use codex_protocol::config_types::CollaborationMode;
 use codex_protocol::config_types::MultiAgentMode;
 use codex_protocol::config_types::Personality;
@@ -70,6 +71,12 @@ pub struct ThreadStartParams {
     #[experimental("thread/start.useSearchMcp")]
     #[ts(optional = nullable)]
     pub use_search_mcp: Option<bool>,
+    /// Environment of the terminal this client runs in. When present, the thread's commands
+    /// and hooks start from it instead of the app-server's own environment, still subject to
+    /// `shell_environment_policy`. Never logged or persisted.
+    #[experimental("thread/start.clientEnvironment")]
+    #[ts(optional = nullable)]
+    pub client_environment: Option<ClientEnvironment>,
     #[ts(optional = nullable)]
     pub model: Option<String>,
     #[ts(optional = nullable)]
@@ -416,6 +423,12 @@ pub struct ThreadResumeParams {
     #[experimental("thread/resume.useSearchMcp")]
     #[ts(optional = nullable)]
     pub use_search_mcp: Option<bool>,
+    /// Environment of the terminal this client runs in. When present, the thread's commands
+    /// and hooks start from it instead of the app-server's own environment, still subject to
+    /// `shell_environment_policy`. Never logged or persisted.
+    #[experimental("thread/resume.clientEnvironment")]
+    #[ts(optional = nullable)]
+    pub client_environment: Option<ClientEnvironment>,
     pub thread_id: String,
 
     /// [UNSTABLE] FOR CODEX CLOUD - DO NOT USE.
@@ -625,6 +638,12 @@ pub struct ThreadForkParams {
     #[experimental("thread/fork.useSearchMcp")]
     #[ts(optional = nullable)]
     pub use_search_mcp: Option<bool>,
+    /// Environment of the terminal this client runs in. When present, the thread's commands
+    /// and hooks start from it instead of the app-server's own environment, still subject to
+    /// `shell_environment_policy`. Never logged or persisted.
+    #[experimental("thread/fork.clientEnvironment")]
+    #[ts(optional = nullable)]
+    pub client_environment: Option<ClientEnvironment>,
     pub thread_id: String,
 
     /// Start from the loaded parent's effective config, tools, environments, and

@@ -57,6 +57,7 @@ pub use codex_app_server::in_process::StateDbHandle;
 pub use codex_app_server::in_process::ThreadPermissions;
 use codex_app_server::in_process::ThreadPermissionsReader;
 pub use codex_app_server::verified_local_daemon_socket;
+use codex_app_server_protocol::ClientEnvironment;
 use codex_app_server_protocol::ClientInfo;
 use codex_app_server_protocol::ClientNotification;
 use codex_app_server_protocol::ClientRequest;
@@ -723,6 +724,9 @@ impl AppServerRequestHandle {
                 if handle.prefers_search_mcp() {
                     apply_search_preference(&mut request);
                 }
+                if let Some(environment) = handle.client_environment() {
+                    apply_client_environment(&mut request, environment);
+                }
                 handle.request(request).await
             }
             Self::Cloud(handle) => handle.request(request).await,
@@ -759,6 +763,20 @@ fn apply_search_preference(request: &mut ClientRequest) {
         _ => return,
     };
     choice.get_or_insert(true);
+}
+
+/// A shared server must run each thread with the environment of the terminal that owns it.
+fn apply_client_environment(request: &mut ClientRequest, environment: &ClientEnvironment) {
+    let target = match request {
+        ClientRequest::ThreadStart { params, .. } => &mut params.client_environment,
+        ClientRequest::ThreadResume { params, .. } => &mut params.client_environment,
+        // Prediction forks inherit the parent's config and reject launch overrides.
+        ClientRequest::ThreadFork { params, .. } if !params.experimental_prediction_mode => {
+            &mut params.client_environment
+        }
+        _ => return,
+    };
+    target.get_or_insert_with(|| environment.clone());
 }
 
 impl AppServerClient {

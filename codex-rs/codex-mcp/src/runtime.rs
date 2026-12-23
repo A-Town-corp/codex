@@ -1500,6 +1500,7 @@ mod tests {
             required: false,
             startup_readiness: Default::default(),
             supports_parallel_tool_calls: false,
+            private_connection: false,
             tool_input_schema_max_bytes: None,
             omit_tools_from: None,
             disabled_reason: None,

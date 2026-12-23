@@ -36,6 +36,34 @@ async fn embedded_exec_applies_search_preference_at_thread_start() {
 }
 
 #[test]
+fn client_environment_reaches_every_thread_launch() {
+    let environment = ClientEnvironment(std::collections::HashMap::from([(
+        "PANE_NAME".to_string(),
+        "secret-value".to_string(),
+    )]));
+    for (method, params, sent) in [
+        ("thread/start", json!({}), true),
+        ("thread/resume", json!({"threadId":"source"}), true),
+        ("thread/fork", json!({"threadId":"source"}), true),
+        (
+            "thread/fork",
+            json!({"threadId":"source","experimentalPredictionMode":true,"ephemeral":true}),
+            false,
+        ),
+        ("thread/read", json!({"threadId":"source"}), false),
+    ] {
+        let mut request = request(method, params);
+        apply_client_environment(&mut request, &environment);
+        assert!(!format!("{request:?}").contains("secret-value"));
+        assert_eq!(
+            json!(request)["params"]["clientEnvironment"]["PANE_NAME"],
+            json!(sent.then_some("secret-value")),
+            "{method}"
+        );
+    }
+}
+
+#[test]
 fn search_preference_respects_explicit_choices_and_isolated_requests() {
     for (method, params, expected) in [
         ("thread/start", json!({"useSearchMcp": false}), Some(false)),

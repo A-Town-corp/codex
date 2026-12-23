@@ -852,6 +852,7 @@ pub(crate) fn shell_environment_policy(env_policy: &ExecEnvPolicy) -> ShellEnvir
             .map(|pattern| EnvironmentVariablePattern::new_case_insensitive(pattern))
             .collect(),
         use_profile: false,
+        client_environment: None,
     }
 }
 
