@@ -195,7 +195,7 @@ fn native_runtime_workspace_roots(
 }
 
 /// Longer than the 8 seconds that a terminal waits at most between two connection attempts.
-/// Without a terminal, the turn continues with the server's environment.
+/// Without a terminal, the turn stays interrupted. A client can still resume the thread.
 const RECOVERY_CLIENT_LIMIT: Duration = Duration::from_secs(10);
 
 const CLIENT_ENVIRONMENT_MISMATCH: &str = "clientEnvironment differs from the active one";
@@ -4210,7 +4210,7 @@ impl ThreadRequestProcessor {
     }
 
     /// Waits until the client of a restored thread brings its environment back, at most
-    /// `RECOVERY_CLIENT_LIMIT`. Returns false if the thread was unloaded meanwhile.
+    /// `RECOVERY_CLIENT_LIMIT`. Returns whether the interrupted turn can continue with it.
     pub(crate) async fn wait_for_recovery_client(&self, thread_id: &str) -> bool {
         let Ok(thread_id) = ThreadId::from_string(thread_id) else {
             return false;
@@ -4227,8 +4227,16 @@ impl ThreadRequestProcessor {
                 .shell_environment_policy
                 .client_environment
                 .is_some();
-            if returned || Instant::now() >= deadline {
+            if returned {
                 return true;
+            }
+            if Instant::now() >= deadline {
+                info!(
+                    "no client brought its environment back; thread {thread_id} stays interrupted"
+                );
+                let state = self.thread_state_manager.thread_state(thread_id).await;
+                state.lock().await.recovery_awaits_client = false;
+                return false;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -5854,6 +5862,15 @@ impl ThreadRequestProcessor {
                 _ => internal_error(format!("failed to inherit parent state: {err}")),
             })?;
             options.config.ephemeral = ephemeral;
+            // The fork belongs to the client that sent an environment, not to the parent's.
+            if client_environment.is_some() {
+                options
+                    .config
+                    .permissions
+                    .shell_environment_policy
+                    .client_environment
+                    .clone_from(&client_environment);
+            }
             // Runtime retention does not change the inherited prompt or cache key.
             if let Some(value) = cli_overrides
                 .as_ref()

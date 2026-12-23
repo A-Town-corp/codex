@@ -48,6 +48,20 @@ fn shutdown_waits_for_admitted_requests_but_force_remains_available() {
 }
 
 #[test]
+fn a_stop_request_during_an_idle_exit_does_not_force_it() {
+    let admission = TurnAdmission::default();
+    let mut shutdown = ShutdownState::default();
+    let (connection_count, running_turn_count) = (0, 1);
+    let mut signal = |signal| {
+        shutdown.on_signal(signal, connection_count, running_turn_count, &admission);
+        shutdown.forced()
+    };
+    assert!(!signal(ShutdownSignal::Idle));
+    assert!(!signal(ShutdownSignal::Forceable), "nobody asked before");
+    assert!(signal(ShutdownSignal::Forceable));
+}
+
+#[test]
 fn log_format_from_env_value_matches_json_values_case_insensitively() {
     assert_eq!(LogFormat::from_env_value(Some("json")), LogFormat::Json);
     assert_eq!(LogFormat::from_env_value(Some("JSON")), LogFormat::Json);

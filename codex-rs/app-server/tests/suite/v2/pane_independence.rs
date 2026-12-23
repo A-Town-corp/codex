@@ -256,6 +256,94 @@ async fn each_pane_runs_commands_and_hooks_with_its_own_environment() -> Result<
     Ok(())
 }
 
+/// A prediction fork copies the loaded parent's configuration, but not the environment of the
+/// pane that owns the parent when another pane sends its own.
+#[tokio::test]
+async fn a_prediction_fork_uses_the_environment_that_its_pane_sends() -> Result<()> {
+    skip_if_remote!(Ok(()), "commands run on the app-server host");
+    let variable = if cfg!(windows) {
+        "$env:PANE_NAME"
+    } else {
+        "$PANE_NAME"
+    };
+    let run = exec_command(
+        json!({ "cmd": format!("echo \"command-{variable}-end\""), "yield_time_ms": 10_000 }),
+    );
+    let server = create_mock_responses_server_sequence_unchecked(vec![
+        create_final_assistant_message_sse_response("parent")?,
+        run.clone(),
+        create_final_assistant_message_sse_response("done")?,
+        run,
+        create_final_assistant_message_sse_response("done")?,
+    ])
+    .await;
+    let codex_home = TempDir::new()?;
+    MockResponsesConfig::new(&server.uri())
+        .with_sandbox_mode("danger-full-access")
+        .enable_feature(Feature::CodexHooks)
+        .with_extra_config(&format!(
+            "[[hooks.UserPromptSubmit]]\n[[hooks.UserPromptSubmit.hooks]]\n\
+             type = \"command\"\ncommand = 'echo \"hook-{variable}-end\"'\n"
+        ))
+        .write(codex_home.path())?;
+    let (mut process, address) = spawn_websocket_server(codex_home.path()).await?;
+    let environment = |name: &str| {
+        let mut environment: HashMap<String, String> = std::env::vars().collect();
+        environment.insert("PANE_NAME".to_string(), name.to_string());
+        environment
+    };
+    let mut first = Pane::open(address, "first").await?;
+    let mut second = Pane::open(address, "second").await?;
+    let parent = first
+        .thread(
+            "thread/start",
+            json!({
+                "clientEnvironment": environment("first"),
+                "config": { "bypass_hook_trust": true },
+            }),
+        )
+        .await?;
+    first.start_turn(&parent).await?;
+    first.turn_completed().await.context("parent turn")?;
+
+    // Without an environment, the fork keeps everything of its parent.
+    for sent in [Some(environment("second")), None] {
+        let fork = second
+            .thread(
+                "thread/fork",
+                json!({
+                    "threadId": parent,
+                    "experimentalPredictionMode": true,
+                    "ephemeral": true,
+                    "excludeTurns": true,
+                    "clientEnvironment": sent,
+                }),
+            )
+            .await?;
+        second.start_turn(&fork).await?;
+        second.turn_completed().await.context("turn of the fork")?;
+    }
+
+    let requests = server.received_requests().await.context("requests")?;
+    let bodies = requests
+        .iter()
+        .filter(|request| request.url.path().ends_with("/responses"))
+        .map(|request| String::from_utf8_lossy(&request.body).into_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(bodies.len(), 5);
+    let commands = [&bodies[2], &bodies[4]]
+        .map(|body| ["first", "second"].map(|name| body.contains(&format!("command-{name}-end"))));
+    assert_eq!(commands, [[false, true], [true, false]]);
+    // The parent's prompt already ran the hook once in its own environment.
+    let hooks = [&bodies[2], &bodies[4]].map(|body| {
+        ["first", "second"].map(|name| body.matches(&format!("hook-{name}-end")).count())
+    });
+    assert_eq!(hooks, [[1, 1], [2, 0]]);
+
+    process.kill().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_private_mcp_server_gets_one_connection_per_pane() -> Result<()> {
     skip_if_remote!(Ok(()), "the local stdio executable is a host-local fixture");

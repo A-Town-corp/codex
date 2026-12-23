@@ -220,6 +220,8 @@ enum OutboundControlEvent {
 struct ShutdownState {
     requested: bool,
     forced: bool,
+    /// The server stops by itself and nobody has asked it to yet.
+    idle: bool,
     last_logged_running_turn_count: Option<usize>,
 }
 
@@ -231,6 +233,8 @@ enum ShutdownAction {
 #[derive(Clone, Copy)]
 enum ShutdownSignal {
     Forceable,
+    /// The server stops by itself because nobody uses it.
+    Idle,
     #[cfg(unix)]
     GracefulOnly,
 }
@@ -281,13 +285,15 @@ impl ShutdownState {
     ) {
         if self.requested {
             if matches!(signal, ShutdownSignal::Forceable) {
-                self.forced = true;
+                // The first request after an idle exit still waits for running work.
+                self.forced |= !std::mem::take(&mut self.idle);
             }
             return;
         }
 
         turn_admission.begin_drain();
         self.requested = true;
+        self.idle = matches!(signal, ShutdownSignal::Idle);
         self.last_logged_running_turn_count = None;
         info!(
             "received shutdown signal; entering graceful restart drain (connections={}, runningAssistantTurns={}, new client turns rejected)",
@@ -1211,7 +1217,7 @@ pub async fn run_main_with_transport_options(
                     }
                     () = idle_exit.expired() => {
                         info!("no client connected and no turn running; stopping the administrator daemon");
-                        shutdown_state.on_signal(ShutdownSignal::Forceable, connections.len(), *running_turn_count_rx.borrow(), &processor.turn_admission);
+                        shutdown_state.on_signal(ShutdownSignal::Idle, connections.len(), *running_turn_count_rx.borrow(), &processor.turn_admission);
                     }
                     changed = running_turn_count_rx.changed(), if administrator_daemon || shutdown_state.requested() => {
                         if changed.is_err() {

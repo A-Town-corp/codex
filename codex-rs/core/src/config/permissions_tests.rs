@@ -83,6 +83,46 @@ fn a_client_path_uses_only_the_helper_directory_of_this_process() -> anyhow::Res
     Ok(())
 }
 
+#[cfg(windows)]
+#[test]
+fn every_spelling_of_a_client_path_loses_the_helper_directory_of_the_client() -> anyhow::Result<()>
+{
+    let home = TempDir::new()?;
+    let helpers = home.path().join("tmp").join("arg0-windows");
+    let own = helpers.join("codex-arg0-own").display().to_string();
+    let client = helpers.join("codex-arg0-client").display().to_string();
+    let spellings = [
+        client.to_uppercase(),
+        client.replace('\\', "/"),
+        format!(r"\\?\{client}"),
+        format!("\"{client}\""),
+    ];
+    let mut environment = ClientEnvironment(
+        [
+            (
+                "PATH".to_string(),
+                format!(r"{};C:\first", spellings.join(";")),
+            ),
+            ("Path".to_string(), format!(r"C:\second;{client}")),
+        ]
+        .into(),
+    );
+    replace_arg0_helper_dir(
+        home.path(),
+        &mut environment,
+        Some(AbsolutePathBuf::from_absolute_path(&own)?),
+    );
+    assert_eq!(
+        environment.0,
+        [
+            ("PATH".to_string(), format!(r"{own};C:\first")),
+            ("Path".to_string(), format!(r"{own};C:\second")),
+        ]
+        .into()
+    );
+    Ok(())
+}
+
 #[test]
 fn windows_verbatim_path_prefix_does_not_count_as_glob_syntax() {
     assert!(!contains_glob_chars_for_platform(

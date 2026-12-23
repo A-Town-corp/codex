@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::io;
 use std::path::Path;
+use std::path::PathBuf;
 
 use codex_config::ConfigPathContext;
 use codex_config::permissions_toml::FilesystemPermissionToml;
@@ -44,6 +45,7 @@ use super::ProjectConfig;
 use super::permission_path;
 #[cfg(test)]
 use super::permission_path::contains_glob_chars_for_platform;
+use crate::path_utils::normalize_for_native_workdir;
 
 pub(crate) const BUILT_IN_READ_ONLY_PROFILE: &str = BUILT_IN_PERMISSION_PROFILE_READ_ONLY;
 pub(crate) const BUILT_IN_WORKSPACE_PROFILE: &str = BUILT_IN_PERMISSION_PROFILE_WORKSPACE;
@@ -76,27 +78,26 @@ fn replace_arg0_helper_dir(
     environment: &mut ClientEnvironment,
     own: Option<AbsolutePathBuf>,
 ) {
-    let Some(path) = environment.0.iter_mut().find_map(|(name, value)| {
-        let is_path = if cfg!(windows) {
+    let own = own.map(AbsolutePathBuf::into_path_buf);
+    let join = |entries: Vec<PathBuf>| std::env::join_paths(entries).ok()?.into_string().ok();
+    // A Windows environment can hold several spellings of the name.
+    for (_, path) in environment.0.iter_mut().filter(|(name, _)| {
+        if cfg!(windows) {
             name.eq_ignore_ascii_case("PATH")
         } else {
-            name == "PATH"
-        };
-        is_path.then_some(value)
-    }) else {
-        return;
-    };
-    let entries = std::env::split_paths(path)
-        .filter(|entry| !is_arg0_helper_dir(codex_home, entry))
-        .collect::<Vec<_>>();
-    let entries = own
-        .map(AbsolutePathBuf::into_path_buf)
-        .into_iter()
-        .chain(entries);
-    if let Ok(joined) = std::env::join_paths(entries)
-        && let Ok(joined) = joined.into_string()
-    {
-        *path = joined;
+            *name == "PATH"
+        }
+    }) {
+        let entries = std::env::split_paths(path)
+            .filter(|entry| !is_arg0_helper_dir(codex_home, entry))
+            .collect::<Vec<_>>();
+        // Whatever fails, never keep the client's helper directory.
+        *path = join(own.iter().chain(&entries).cloned().collect())
+            .or_else(|| {
+                tracing::warn!("the helper directory of this process does not fit into PATH");
+                join(entries)
+            })
+            .unwrap_or_default();
     }
 }
 
@@ -105,10 +106,23 @@ fn is_arg0_helper_dir(codex_home: &Path, path: &Path) -> bool {
         .join("tmp")
         .join(format!("arg0-{}", std::env::consts::OS));
     let legacy_root = codex_home.join("tmp").join("arg0");
-    (path.parent() == Some(arg0_root.as_path()) || path.parent() == Some(legacy_root.as_path()))
-        && path
-            .file_name()
-            .is_some_and(|name| name.to_string_lossy().starts_with("codex-arg0"))
+    let path = comparable_path(path);
+    path.parent().is_some_and(|parent| {
+        parent == comparable_path(&arg0_root) || parent == comparable_path(&legacy_root)
+    }) && path
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().starts_with("codex-arg0"))
+}
+
+/// Windows ignores case and accepts a verbatim prefix. The directory may no longer exist, so
+/// this compares names instead of asking the file system.
+fn comparable_path(path: &Path) -> PathBuf {
+    if cfg!(windows) {
+        let path = normalize_for_native_workdir(path);
+        PathBuf::from(path.to_string_lossy().to_lowercase())
+    } else {
+        path.to_path_buf()
+    }
 }
 
 pub(crate) fn default_builtin_permission_profile_name(

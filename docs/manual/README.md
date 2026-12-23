@@ -102,20 +102,22 @@ stop` they stay disconnected until something starts it again.
 
 ### Terminals that share a daemon
 
-- Only a client that received an approval or input request can answer it. An answer from
-  another client is ignored and the request stays pending.
+- Only a client that was sent an approval, input or sign-in refresh request, and is still
+  connected, can answer it. An answer from another client is ignored and the request stays
+  pending. Connection numbers are never reused.
 - On Windows the terminal sends its environment as `clientEnvironment` with thread start,
   resume and fork. Commands and hooks of that thread use it, after
   `shell_environment_policy`. Values are never logged. The daemon drops variables that
   describe the terminal that started it. Values that MCP servers take from the environment
   (`env_vars`) and the `command/exec` and `process/spawn` requests still use the daemon's.
 - A thread keeps the environment of the client that loaded it. A second client that joins a
-  loaded thread does not change it; the daemon logs a warning. The daemon replaces only the
+  loaded thread does not change it; the daemon logs a warning. Leaving `clientEnvironment` out
+  of a resume or of a prediction fork means "keep what the loaded thread has". The daemon replaces only the
   client's `apply_patch` helper directory in `PATH` with its own, which outlives the client.
 - A restart of the daemon does not save environments, because they can hold secrets. An
   interrupted turn waits up to 10 seconds for its terminal to reconnect and bring the
-  environment back. Without a terminal it continues with the daemon's environment until one
-  resumes the session. A goal that continues by itself between turns does not wait.
+  environment back. Without a terminal it stays interrupted, and the session can be resumed
+  later. A goal that continues by itself between turns does not wait.
 - The administrator daemon stops a thread 10 seconds after the last terminal that opened it
   closed or lost its connection, also during a turn or while an approval waits. A terminal
   that reconnects reopens only the session on its screen, so its other running sessions stop

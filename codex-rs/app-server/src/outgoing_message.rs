@@ -215,9 +215,8 @@ pub(crate) struct ThreadScopedOutgoingMessageSender {
 }
 
 struct PendingCallbackEntry {
-    /// Connections this request was delivered to, the only ones that may answer it.
-    /// `None` for a request broadcast to every connection.
-    recipients: Option<HashSet<ConnectionId>>,
+    /// Open connections this request was sent to, the only ones that may answer it.
+    recipients: HashSet<ConnectionId>,
     verification_owner: Option<ConnectionId>,
     verification_auth_revision: Option<u64>,
     verification_identity: Option<user_verification_auth::Identity>,
@@ -441,6 +440,9 @@ impl OutgoingMessageSender {
             .remove(&connection_id);
         self.disconnect_user_verification_connection(connection_id)
             .await;
+        for entry in self.request_id_to_callback.lock().await.values_mut() {
+            entry.recipients.remove(&connection_id);
+        }
         let mut request_contexts = self.request_contexts.lock().await;
         request_contexts.retain(|request_id, context| {
             if request_id.connection_id != connection_id {
@@ -505,6 +507,7 @@ impl OutgoingMessageSender {
         RequestId::Integer(self.next_server_request_id.fetch_add(1, Ordering::Relaxed))
     }
 
+    /// Without `connection_ids`, sends the request to every initialized connection.
     pub(crate) async fn send_request_to_connections(
         &self,
         connection_ids: Option<&[ConnectionId]>,
@@ -566,12 +569,22 @@ impl OutgoingMessageSender {
         } else {
             connection_ids
         };
+        let connection_ids = match connection_ids {
+            Some(connection_ids) => connection_ids.to_vec(),
+            None => self
+                .replay_connections
+                .lock()
+                .await
+                .keys()
+                .copied()
+                .collect(),
+        };
         {
             let mut request_id_to_callback = self.request_id_to_callback.lock().await;
             request_id_to_callback.insert(
                 id,
                 PendingCallbackEntry {
-                    recipients: connection_ids.map(|ids| ids.iter().copied().collect()),
+                    recipients: connection_ids.iter().copied().collect(),
                     verification_owner,
                     verification_auth_revision,
                     verification_identity: verification_identity.clone(),
@@ -596,44 +609,23 @@ impl OutgoingMessageSender {
         }
 
         let outgoing_message = OutgoingMessage::Request(request.clone());
-        let send_result = match connection_ids {
-            None => {
-                self.sender
-                    .send(OutgoingEnvelope::Broadcast {
-                        message: outgoing_message,
-                    })
-                    .await
+        for connection_id in connection_ids {
+            if let Err(err) = self
+                .sender
+                .send(OutgoingEnvelope::ToConnection {
+                    connection_id,
+                    message: outgoing_message.clone(),
+                    write_complete_tx: None,
+                })
+                .await
+            {
+                warn!("failed to send request {outgoing_message_id:?} to client: {err:?}");
+                let mut request_id_to_callback = self.request_id_to_callback.lock().await;
+                request_id_to_callback.remove(&outgoing_message_id);
+                break;
             }
-            Some(connection_ids) => {
-                let mut send_error = None;
-                for connection_id in connection_ids {
-                    if let Err(err) = self
-                        .sender
-                        .send(OutgoingEnvelope::ToConnection {
-                            connection_id: *connection_id,
-                            message: outgoing_message.clone(),
-                            write_complete_tx: None,
-                        })
-                        .await
-                    {
-                        send_error = Some(err);
-                        break;
-                    } else {
-                        self.analytics_events_client
-                            .track_server_request(connection_id.0, request.clone());
-                    }
-                }
-                match send_error {
-                    Some(err) => Err(err),
-                    None => Ok(()),
-                }
-            }
-        };
-
-        if let Err(err) = send_result {
-            warn!("failed to send request {outgoing_message_id:?} to client: {err:?}");
-            let mut request_id_to_callback = self.request_id_to_callback.lock().await;
-            request_id_to_callback.remove(&outgoing_message_id);
+            self.analytics_events_client
+                .track_server_request(connection_id.0, request.clone());
         }
         (outgoing_message_id, rx_approve)
     }
@@ -690,9 +682,7 @@ impl OutgoingMessageSender {
                 if replay.disconnect.is_cancelled() {
                     return;
                 }
-                if let Some(recipients) = &mut entry.recipients {
-                    recipients.insert(connection_id);
-                }
+                entry.recipients.insert(connection_id);
                 let (tx, receipt) = oneshot::channel();
                 permit.send(OutgoingEnvelope::ToConnection {
                     connection_id,
@@ -816,11 +806,9 @@ impl OutgoingMessageSender {
             .contains(&connection_id);
         let mut callbacks = self.request_id_to_callback.lock().await;
         let entry = callbacks.get(id)?;
-        let delivered = entry
-            .recipients
-            .as_ref()
-            .is_none_or(|recipients| recipients.contains(&connection_id));
-        if !delivered || (requires_human_approval(&entry.request) && !human_approval) {
+        if !entry.recipients.contains(&connection_id)
+            || (requires_human_approval(&entry.request) && !human_approval)
+        {
             warn!(
                 ?connection_id,
                 "rejected an answer to {id:?} from a connection that did not receive it"
@@ -1231,6 +1219,8 @@ mod tests {
     use codex_app_server_protocol::AccountUpdatedNotification;
     use codex_app_server_protocol::ApplyPatchApprovalParams;
     use codex_app_server_protocol::AuthMode;
+    use codex_app_server_protocol::ChatgptAuthTokensRefreshParams;
+    use codex_app_server_protocol::ChatgptAuthTokensRefreshReason;
     use codex_app_server_protocol::CommandExecutionApprovalDecision;
     use codex_app_server_protocol::CommandExecutionRequestApprovalParams;
     use codex_app_server_protocol::ConfigWarningNotification;
@@ -1881,6 +1871,7 @@ mod tests {
         let outgoing =
             OutgoingMessageSender::new(tx, codex_analytics::AnalyticsEventsClient::disabled());
 
+        outgoing.connection_initialized(ConnectionId(1)).await;
         let (request_id, wait_for_result) = outgoing
             .send_request(ServerRequestPayload::ApplyPatchApproval(
                 ApplyPatchApprovalParams {
@@ -1968,6 +1959,83 @@ mod tests {
         assert!(timeout(Duration::from_millis(50), replay).await.is_err());
         outgoing
             .notify_client_response(other, id, answer.clone())
+            .await;
+        assert_eq!(waiter.await.expect("answered"), Ok(answer));
+    }
+
+    #[tokio::test]
+    async fn only_initialized_connections_receive_and_answer_an_untargeted_request() {
+        let (tx, mut rx) = mpsc::channel::<OutgoingEnvelope>(16);
+        let outgoing =
+            OutgoingMessageSender::new(tx, codex_analytics::AnalyticsEventsClient::disabled());
+        let (recipient, late, uninitialized) = (ConnectionId(1), ConnectionId(2), ConnectionId(3));
+        outgoing.connection_initialized(recipient).await;
+        let (id, mut waiter) = outgoing
+            .send_request(ServerRequestPayload::ChatgptAuthTokensRefresh(
+                ChatgptAuthTokensRefreshParams {
+                    reason: ChatgptAuthTokensRefreshReason::Unauthorized,
+                    previous_account_id: None,
+                },
+            ))
+            .await;
+        outgoing.connection_initialized(late).await;
+
+        for other in [late, uninitialized] {
+            outgoing
+                .notify_client_response(other, id.clone(), json!({ "from": "other" }))
+                .await;
+            outgoing
+                .notify_client_error(other, id.clone(), internal_error("not mine"))
+                .await;
+        }
+        assert!(waiter.try_recv().is_err(), "another connection answered");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(OutgoingEnvelope::ToConnection {
+                connection_id,
+                message: OutgoingMessage::Request(_),
+                ..
+            }) if connection_id == recipient
+        ));
+        assert!(rx.try_recv().is_err());
+
+        let answer = json!({ "from": "recipient" });
+        outgoing
+            .notify_client_response(recipient, id, answer.clone())
+            .await;
+        assert_eq!(waiter.await.expect("answered"), Ok(answer));
+    }
+
+    #[tokio::test]
+    async fn a_closed_connection_can_no_longer_answer() {
+        let (tx, _rx) = mpsc::channel::<OutgoingEnvelope>(16);
+        let outgoing =
+            OutgoingMessageSender::new(tx, codex_analytics::AnalyticsEventsClient::disabled());
+        let (closed, open) = (ConnectionId(1), ConnectionId(2));
+        let thread_id = ThreadId::new();
+        let (id, mut waiter) = outgoing
+            .send_request_to_connections(
+                Some(&[closed, open]),
+                ServerRequestPayload::FileChangeRequestApproval(FileChangeRequestApprovalParams {
+                    thread_id: thread_id.to_string(),
+                    turn_id: "turn-1".to_string(),
+                    item_id: "call-1".to_string(),
+                    started_at_ms: 0,
+                    reason: None,
+                    grant_root: None,
+                }),
+                Some(thread_id),
+            )
+            .await;
+        let answer = json!({ "decision": "accept" });
+
+        outgoing.connection_closed(closed).await;
+        outgoing
+            .notify_client_response(closed, id.clone(), answer.clone())
+            .await;
+        assert!(waiter.try_recv().is_err(), "a closed connection answered");
+        outgoing
+            .notify_client_response(open, id, answer.clone())
             .await;
         assert_eq!(waiter.await.expect("answered"), Ok(answer));
     }

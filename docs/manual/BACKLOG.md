@@ -22,6 +22,12 @@
 
 ## Done
 
+- 2026-12-23: Only connections that were sent a request can answer it, also for requests to
+  every client, and a closed connection loses that right. A prediction fork uses the
+  environment its client sends. An interrupted turn stays interrupted when its terminal does
+  not return after a daemon restart, instead of running in the daemon's environment. The
+  client's `apply_patch` helper directory is removed from every spelling of `PATH`. A first
+  stop request during an idle exit no longer forces it. Each regression test failed first.
 - 2026-12-23: Every Windows Unix-socket client checks its server's process before it sends
   anything, peer checks refuse a process that exited or was created after the lookup, and
   elevated processes use administrator-only directories whatever the path looks like. An

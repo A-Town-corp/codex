@@ -817,6 +817,101 @@ async fn a_terminal_brings_its_environment_back_to_a_recovered_turn() -> Result<
     Ok(())
 }
 
+/// Without its terminal, an interrupted turn must not continue in the server's environment.
+#[tokio::test]
+async fn a_recovered_turn_stays_interrupted_without_its_terminal() -> Result<()> {
+    use core_test_support::responses;
+
+    let variable = if cfg!(windows) {
+        "$env:PANE_NAME"
+    } else {
+        "$PANE_NAME"
+    };
+    let arguments = json!({
+        "cmd": format!("echo \"command-{variable}-end\""),
+        "yield_time_ms": 10_000,
+    });
+    let home = TempDir::new()?;
+    let (_hold_original, original_gate) = oneshot::channel();
+    let (mock, _completions) = start_streaming_sse_server(vec![
+        vec![stream_chunk(Some(original_gate), "Original")?],
+        vec![StreamingSseChunk {
+            gate: None,
+            body: responses::sse(vec![
+                responses::ev_response_created("next"),
+                responses::ev_function_call("next", "exec_command", &arguments.to_string()),
+                responses::ev_completed("next"),
+            ]),
+        }],
+        vec![stream_chunk(/*gate*/ None, "Next")?],
+    ])
+    .await;
+    create_config_toml(home.path(), mock.uri(), "never")?;
+    let config = home.path().join("config.toml");
+    let contents = std::fs::read_to_string(&config)?;
+    std::fs::write(
+        &config,
+        contents.replace("\"read-only\"", "\"danger-full-access\""),
+    )?;
+    let capabilities = || InitializeCapabilities {
+        experimental_api: true,
+        ..Default::default()
+    };
+    let mut pane_environment: HashMap<String, String> = std::env::vars().collect();
+    pane_environment.insert("PANE_NAME".into(), "pane".into());
+    let server_environment = [("PANE_NAME", "server")];
+    let socket = home.path().join("control/server.sock");
+    let state = DaemonState::prepare(home.path()).await?;
+    let mut server = spawn_server_with_env(home.path(), &socket, &server_environment)?;
+    let mut client = connect_daemon_client(&socket, capabilities()).await?;
+    let id = start_thread(
+        &mut client,
+        /*id*/ 2,
+        json!({"clientEnvironment":pane_environment}),
+    )
+    .await?
+    .thread
+    .id;
+    start_turn(&mut client, /*id*/ 3, &id).await?;
+    wait_for_requests(&mock, /*count*/ 1).await?;
+    request_shutdown(&server, &socket).await?;
+    timeout(DEFAULT_READ_TIMEOUT, async {
+        while !state.recovery_file().exists() {
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await?;
+    request_shutdown(&server, &socket).await?;
+    wait_success(&mut server).await?;
+
+    let mut successor = spawn_server_with_env(home.path(), &socket, &server_environment)?;
+    // The server gives the terminal 10 seconds. A client without an environment does not count,
+    // but keeps the session loaded, also in the administrator daemon.
+    let mut viewer = connect_daemon_client(&socket, capabilities()).await?;
+    let resume = json!({"threadId":id,"excludeTurns":true});
+    request(&mut viewer, /*id*/ 2, "thread/resume", resume).await?;
+    sleep(Duration::from_secs(13)).await;
+    assert_eq!(mock.requests().await.len(), 1, "the turn continued");
+
+    // The terminal can still resume the session later, with its own environment.
+    let mut client = connect_daemon_client(&socket, capabilities()).await?;
+    let resumed = request(
+        &mut client,
+        /*id*/ 2,
+        "thread/resume",
+        json!({"threadId":id,"clientEnvironment":pane_environment}),
+    )
+    .await?;
+    assert_eq!(resumed["thread"]["turns"][0]["status"], "interrupted");
+    start_turn(&mut client, /*id*/ 3, &id).await?;
+    wait_for_requests(&mock, /*count*/ 3).await?;
+    let requests = mock.requests().await;
+    successor.kill().await?;
+    let body = String::from_utf8_lossy(&requests[2]);
+    assert!(body.contains("command-pane-end"), "{body}");
+    Ok(())
+}
+
 async fn wait_success(server: &mut Child) -> Result<()> {
     anyhow::ensure!(
         timeout(Duration::from_secs(10), server.wait())
