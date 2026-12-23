@@ -21,7 +21,7 @@ use tokio::io::ReadBuf;
 /// supported by the platform (0700 on Unix, a protected user-only DACL on Windows).
 /// Windows rejects existing directories unless they already have that owner and DACL;
 /// changing permissions cannot revoke access held through preexisting handles.
-/// Directories in `elevated_state_base` admit only administrators and SYSTEM instead.
+/// An elevated Windows process requires administrators and SYSTEM only, wherever the directory is.
 pub async fn prepare_private_socket_directory(socket_dir: impl AsRef<Path>) -> IoResult<()> {
     platform::prepare_private_socket_directory(socket_dir.as_ref()).await
 }

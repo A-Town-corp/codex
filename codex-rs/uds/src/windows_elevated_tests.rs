@@ -1,4 +1,5 @@
 use pretty_assertions::assert_eq;
+use std::os::windows::ffi::OsStrExt;
 use std::process::Command;
 
 use super::*;
@@ -59,6 +60,83 @@ fn levels_cover_only_paths_below_the_base() -> io::Result<()> {
         assert_eq!(levels_below(base, Path::new(path))?, None);
     }
     Ok(())
+}
+
+#[test]
+fn every_spelling_of_the_base_gets_the_same_levels() -> io::Result<()> {
+    let base = elevated_state_base()?;
+    let program_data = base.parent().expect("ProgramData");
+    let expected = Some(vec![base.clone(), base.join("daemon")]);
+    let mut spellings = vec![
+        PathBuf::from(base.to_string_lossy().to_lowercase()),
+        PathBuf::from(base.to_string_lossy().to_uppercase()),
+        PathBuf::from(format!(r"\\.\{}", base.display())),
+    ];
+    let long: Vec<u16> = program_data
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let mut short = [0u16; 260];
+    // SAFETY: the input is NUL-terminated and the length matches the live output buffer.
+    let length = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetShortPathNameW(
+            long.as_ptr(),
+            short.as_mut_ptr(),
+            short.len() as u32,
+        )
+    } as usize;
+    // Volumes without short names return the long one, which must match as well.
+    assert!(length > 0 && length < short.len());
+    spellings
+        .push(PathBuf::from(OsString::from_wide(&short[..length])).join(ELEVATED_STATE_DIR_NAME));
+    for spelling in spellings {
+        let path = spelling.join("daemon");
+        assert_eq!(levels_below(&base, &path)?, expected, "{}", path.display());
+        assert!(is_elevated_state_path(&path)?, "{}", path.display());
+    }
+    assert!(!is_elevated_state_path(&program_data.join("daemon"))?);
+    Ok(())
+}
+
+#[test]
+fn elevated_process_refuses_user_only_directories_outside_the_base() {
+    if skip_without_elevation() {
+        return;
+    }
+    let temp = tempfile::TempDir::new().expect("temp directory");
+    let user_only = temp.path().join("user");
+    create_private_directory(&user_only, DirectoryAccess::CurrentUser).expect("user directory");
+    let before = sddl(&user_only);
+    for result in [
+        crate::prepare_private_directory(&user_only),
+        crate::validate_private_socket_path(&user_only.join("socket")).map(|_| ()),
+    ] {
+        assert_eq!(
+            result.expect_err("user-only directory").kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+    assert_eq!(sddl(&user_only), before);
+
+    let admin_only = temp.path().join("admin");
+    crate::prepare_private_directory(&admin_only).expect("administrator directory");
+    validate_directory(&admin_only, DirectoryAccess::Administrators).expect("admin only");
+    crate::validate_private_socket_path(&admin_only.join("socket")).expect("same policy");
+}
+
+#[test]
+fn elevated_process_refuses_paths_without_a_drive() {
+    if skip_without_elevation() {
+        return;
+    }
+    let path = Path::new(r"\\?\Volume{00000000-0000-0000-0000-000000000000}\state");
+    assert_eq!(
+        crate::prepare_private_directory(path)
+            .expect_err("no drive")
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
 }
 
 #[test]

@@ -15,6 +15,11 @@ pub(crate) async fn run(socket_path: &Path) -> anyhow::Result<()> {
     let stream = UnixStream::connect(socket_path)
         .await
         .with_context(|| format!("failed to connect to socket at {}", socket_path.display()))?;
+    // As for every other Windows client, relay nothing to a server with other privileges.
+    #[cfg(windows)]
+    stream
+        .ensure_same_session_peer()
+        .with_context(|| format!("refused app-server at {}", socket_path.display()))?;
     let (mut socket_reader, mut socket_writer) = tokio::io::split(stream);
 
     let copy_socket_to_stdout = async {

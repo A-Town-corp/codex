@@ -7,6 +7,7 @@
 
 use std::fmt;
 use std::io;
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::io::FromRawHandle;
 use std::os::windows::io::OwnedHandle;
@@ -29,6 +30,7 @@ use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
 use windows_sys::Win32::Foundation::SetHandleInformation;
 use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
 use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
+use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 use windows_sys::Win32::Storage::FileSystem::LOCKFILE_EXCLUSIVE_LOCK;
 use windows_sys::Win32::Storage::FileSystem::LOCKFILE_FAIL_IMMEDIATELY;
 use windows_sys::Win32::Storage::FileSystem::LockFileEx;
@@ -103,16 +105,33 @@ pub(crate) fn ensure_not_elevated() -> Result<()> {
 }
 
 /// The last gate before any spawn: an administrator process may only launch a server
-/// whose state is administrator-only, so standard clients never reach its privileges.
+/// whose state is administrator-only, so standard clients never reach its privileges, and a
+/// standard process may never launch one with that state.
 pub(super) fn ensure_launch_matches_instance(pid_file: &Path, is_server: bool) -> Result<()> {
-    if is_server && codex_uds::is_elevated_state_path(pid_file)? {
-        return Ok(());
-    }
+    ensure_launch_allowed(is_elevated()?, pid_file, is_server)
+}
+
+fn ensure_launch_allowed(elevated: bool, pid_file: &Path, is_server: bool) -> Result<()> {
+    let elevated_state = codex_uds::is_elevated_state_path(pid_file)?;
     anyhow::ensure!(
-        !is_elevated()?,
+        !elevated || (is_server && elevated_state),
         "start the standard Windows daemon from a non-elevated terminal; shared clients must not inherit administrator privileges"
     );
+    anyhow::ensure!(
+        elevated || !elevated_state,
+        "start the administrator daemon from an elevated terminal; its state directory is not available to standard processes"
+    );
     Ok(())
+}
+
+/// Keeps `executable` from being changed, renamed or deleted while the returned file is open.
+/// Launching it stays possible.
+pub(super) fn pin_executable(executable: &Path) -> io::Result<std::fs::File> {
+    // Windows also refuses to rename the directories above an open file.
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(executable)
 }
 
 /// A launch that only fails when asked to leave the launcher's Windows job.

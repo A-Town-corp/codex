@@ -183,6 +183,16 @@ impl PidBackend {
         let codex_bin = fs::canonicalize(&self.codex_bin)
             .await
             .unwrap_or_else(|_| self.codex_bin.clone());
+        // An administrator launches the same file that is identified and probed below. The
+        // standard daemon has its own package, which its installer may replace at any time.
+        #[cfg(windows)]
+        let _executable_pin = if crate::backend::windows::is_elevated()? {
+            let pin = crate::backend::windows::pin_executable(&codex_bin)
+                .with_context(|| format!("failed to pin {}", codex_bin.display()))?;
+            Some(pin)
+        } else {
+            None
+        };
         let launched_identity =
             if matches!(self.command_kind, super::PidCommandKind::AppServer { .. }) {
                 executable_identity(&codex_bin).await.ok()

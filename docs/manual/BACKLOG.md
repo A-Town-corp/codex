@@ -22,6 +22,13 @@
 
 ## Done
 
+- 2026-12-23: Every Windows Unix-socket client checks its server's process before it sends
+  anything, peer checks refuse a process that exited or was created after the lookup, and
+  elevated processes use administrator-only directories whatever the path looks like. An
+  elevated client refused a real standard server without sending a byte; before the change it
+  sent the WebSocket handshake. The executable of an elevated daemon stays locked while it is
+  identified and started. The two daemon lifecycle suites passed elevated.
+
 - 2026-12-23: An interrupted turn now waits for its terminal after a daemon restart, so its
   commands and hooks run with that terminal's environment. The regression test failed before
   the fix because the daemon's environment was used. Live elevated terminals kept the cost

@@ -1,5 +1,5 @@
 //! Protect Windows socket rendezvous directories with an inheritable user-only
-//! DACL at creation time. Reject unsafe existing directories instead of repairing them.
+//! DACL (administrators only for elevated processes) at creation time. Reject unsafe existing directories instead of repairing them.
 
 use std::io;
 use std::os::windows::ffi::OsStrExt;

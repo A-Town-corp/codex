@@ -70,7 +70,8 @@ pub(super) fn validate_directory(
 ) -> io::Result<(PathBuf, OwnedHandle)> {
     let parent = directory.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let directory_name = directory.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-    let directory = std::fs::canonicalize(parent)?.join(directory_name);
+    let parent = std::fs::canonicalize(parent)?;
+    let directory = parent.join(directory_name);
     let path_wide: Vec<u16> = directory.as_os_str().encode_wide().chain(Some(0)).collect();
     // Metadata-only access does not enforce sharing restrictions on Windows.
     // Directory listing access makes omission of FILE_SHARE_DELETE pin the path.
@@ -99,6 +100,14 @@ pub(super) fn validate_directory(
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "untrusted socket directory",
+        ));
+    }
+    // The open handle keeps every ancestor from being renamed or turned into a link. Make sure
+    // that none became a link between resolving the parent and opening the directory.
+    if std::fs::canonicalize(&parent)? != parent {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "socket directory moved during validation",
         ));
     }
     let user = crate::windows_security::current_user()?;

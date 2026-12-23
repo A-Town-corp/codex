@@ -62,9 +62,11 @@ The Windows listener checks the kernel-reported peer before the WebSocket
 handshake. User SID, authentication ID, Windows session ID and elevation must
 match, and a peer running under a restricted token is always rejected. That covers
 sandboxed commands, which keep the parent's user, logon and desktop session. A
-missing token or failed identity query closes that connection. The local
-daemon clients (TUI connection, version probe and shutdown request) apply the same
-check to the server before they send anything.
+missing token or failed identity query closes that connection, and so does a peer process
+that exited or was created after the PID lookup. Every client applies the same check to
+the server before it sends anything, also for `--remote unix://PATH` and `app-server
+proxy --sock PATH`. Behind an SSH-forwarded socket the peer is the local SSH client, so start
+it with the same privileges as Codex. `ws://` and `wss://` endpoints have no such check.
 
 ## Standard and administrator daemons on Windows
 
@@ -81,7 +83,9 @@ records, logs, settings and recovery file. There is no fallback from one to the 
 | Lifetime | resident | exits 30 seconds after its last client leaves and no turn runs |
 
 An existing elevated directory with another owner, DACL or a reparse point is refused,
-never repaired. `start` and `version` refuse an elevated server that the daemon commands
+never repaired. The rule follows the process, not the spelling of the path: an elevated
+`app-server --listen unix://PATH` creates the socket's directory for administrators only, and
+refuses an existing directory that is not, or a path that is not on a local drive. `start` and `version` refuse an elevated server that the daemon commands
 do not manage or whose executable contents differ; use `restart` to replace the latter.
 Default `--remote unix://`, `app-server proxy`, archive and queue commands never select
 the elevated daemon. Its directory is not removed on stop.

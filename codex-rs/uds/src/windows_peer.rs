@@ -8,8 +8,11 @@ use std::os::windows::io::OwnedHandle;
 use std::os::windows::io::RawSocket;
 use std::ptr;
 
+use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Foundation::SetLastError;
+use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
 use windows_sys::Win32::Networking::WinSock::SIO_AF_UNIX_GETPEERPID;
 use windows_sys::Win32::Networking::WinSock::SOCKET_ERROR;
 use windows_sys::Win32::Networking::WinSock::WSAGetLastError;
@@ -24,10 +27,14 @@ use windows_sys::Win32::Security::TOKEN_USER;
 use windows_sys::Win32::Security::TokenElevation;
 use windows_sys::Win32::Security::TokenSessionId;
 use windows_sys::Win32::Security::TokenStatistics;
+use windows_sys::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
+use windows_sys::Win32::System::Threading::GetProcessTimes;
 use windows_sys::Win32::System::Threading::OpenProcess;
 use windows_sys::Win32::System::Threading::OpenProcessToken;
 use windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION;
+use windows_sys::Win32::System::Threading::PROCESS_SYNCHRONIZE;
+use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Session {
@@ -140,7 +147,66 @@ fn current_process_token() -> io::Result<OwnedHandle> {
     }
 }
 
-pub(super) fn validate_peer(socket: RawSocket, policy: PeerPolicy) -> io::Result<()> {
+/// The current time in the format and clock of process creation times.
+fn now() -> u64 {
+    let mut time = FILETIME::default();
+    // SAFETY: the destination is a live local.
+    unsafe { GetSystemTimePreciseAsFileTime(&mut time) };
+    file_time(time)
+}
+
+fn file_time(time: FILETIME) -> u64 {
+    (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)
+}
+
+/// Opens the process that had `pid` at `looked_up`. Windows reuses PIDs, so this refuses a
+/// process created after the lookup.
+fn open_peer(pid: u32, looked_up: u64) -> io::Result<OwnedHandle> {
+    let process = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            /*binherithandle*/ 0,
+            pid,
+        )
+    };
+    if process.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let process = unsafe { OwnedHandle::from_raw_handle(process) };
+    let mut created = FILETIME::default();
+    let mut unused = [FILETIME::default(); 3];
+    let [exited, kernel, user] = &mut unused;
+    // SAFETY: the process handle is open, and every destination is a live local.
+    if unsafe { GetProcessTimes(process.as_raw_handle(), &mut created, exited, kernel, user) } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if file_time(created) > looked_up {
+        return Err(peer_changed());
+    }
+    ensure_running(&process)?;
+    Ok(process)
+}
+
+fn ensure_running(process: &OwnedHandle) -> io::Result<()> {
+    // SAFETY: the process handle is open and has synchronize access.
+    match unsafe {
+        WaitForSingleObject(process.as_raw_handle(), /*dwmilliseconds*/ 0)
+    } {
+        WAIT_TIMEOUT => Ok(()),
+        WAIT_OBJECT_0 => Err(peer_changed()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+fn peer_changed() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "Windows socket peer process exited or changed",
+    )
+}
+
+fn peer_pid(socket: RawSocket) -> io::Result<u32> {
     let mut pid = 0u32;
     let mut returned = 0;
     if unsafe {
@@ -166,19 +232,19 @@ pub(super) fn validate_peer(socket: RawSocket, policy: PeerPolicy) -> io::Result
             "socket peer PID unavailable",
         ));
     }
-    let process = unsafe {
-        OpenProcess(
-            PROCESS_QUERY_LIMITED_INFORMATION,
-            /*binherithandle*/ 0,
-            pid,
-        )
-    };
-    if process.is_null() {
-        return Err(io::Error::last_os_error());
-    }
-    let _process = unsafe { OwnedHandle::from_raw_handle(process) };
+    Ok(pid)
+}
+
+/// The kernel reports only a PID, not a handle. The checks around the token query tie it to
+/// one process that existed at the lookup and is still the socket's peer afterwards. They
+/// cannot tell what happened before the lookup, so callers run this directly after
+/// connecting or accepting, and private directories still decide who can reach a socket.
+pub(super) fn validate_peer(socket: RawSocket, policy: PeerPolicy) -> io::Result<()> {
+    let looked_up = now();
+    let pid = peer_pid(socket)?;
+    let process = open_peer(pid, looked_up)?;
     let mut token = ptr::null_mut();
-    if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
+    if unsafe { OpenProcessToken(process.as_raw_handle(), TOKEN_QUERY, &mut token) } == 0 {
         return Err(io::Error::last_os_error());
     }
     let _token = unsafe { OwnedHandle::from_raw_handle(token) };
@@ -192,7 +258,12 @@ pub(super) fn validate_peer(socket: RawSocket, policy: PeerPolicy) -> io::Result
             (*(peer_user.as_ptr().cast::<TOKEN_USER>())).User.Sid,
         ) != 0
     };
-    Session::read(current_token)?.validate(Session::read(token)?, same_user, policy)
+    Session::read(current_token)?.validate(Session::read(token)?, same_user, policy)?;
+    ensure_running(&process)?;
+    if peer_pid(socket)? != pid {
+        return Err(peer_changed());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -201,6 +272,36 @@ mod tests {
     use windows_sys::Win32::Security::CreateRestrictedToken;
     use windows_sys::Win32::Security::SID_AND_ATTRIBUTES;
     use windows_sys::Win32::Security::TOKEN_DUPLICATE;
+
+    #[test]
+    fn peer_process_must_predate_the_lookup_and_still_run() -> io::Result<()> {
+        open_peer(std::process::id(), now())?;
+
+        let before = now();
+        let mut child = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Sleep 60",
+            ])
+            .spawn()?;
+        let created_later = open_peer(child.id(), before);
+        let created_before = open_peer(child.id(), now());
+        child.kill()?;
+        child.wait()?;
+        // The child handle keeps the process object, so its PID cannot be reused yet.
+        let exited = open_peer(child.id(), now());
+
+        created_before?;
+        for refused in [created_later, exited] {
+            assert_eq!(
+                refused.expect_err("not the peer").kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
+        Ok(())
+    }
 
     /// The unelevated sandbox runs commands under a restricted copy of our own token,
     /// which keeps the user, logon and desktop session.
@@ -217,41 +318,44 @@ mod tests {
             Sid: unsafe { (*(user.as_ptr().cast::<TOKEN_USER>())).User.Sid },
             Attributes: 0,
         };
-        let mut sandboxed = ptr::null_mut();
-        if unsafe {
-            CreateRestrictedToken(
-                token,
-                /*flags*/ 0,
-                /*disablesidcount*/ 0,
-                ptr::null(),
-                /*deleteprivilegecount*/ 0,
-                ptr::null(),
-                /*restrictedsidcount*/ 1,
-                &restricting,
-                &mut sandboxed,
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        let _sandboxed = unsafe { OwnedHandle::from_raw_handle(sandboxed) };
-
-        let here = Session::read(token)?;
-        let peer = Session::read(sandboxed)?;
-        assert!(!here.restricted);
-        assert!(peer.restricted);
-        // Isolate the restriction check from any elevation difference.
-        let peer = Session {
-            elevated: here.elevated,
-            ..peer
-        };
-        assert!(
-            here == Session {
-                restricted: false,
-                ..peer
+        // The sandbox adds DISABLE_MAX_PRIVILEGE, LUA_TOKEN and WRITE_RESTRICTED.
+        for flags in [0, 0x1 | 0x4 | 0x8] {
+            let mut sandboxed = ptr::null_mut();
+            if unsafe {
+                CreateRestrictedToken(
+                    token,
+                    flags,
+                    /*disablesidcount*/ 0,
+                    ptr::null(),
+                    /*deleteprivilegecount*/ 0,
+                    ptr::null(),
+                    /*restrictedsidcount*/ 1,
+                    &restricting,
+                    &mut sandboxed,
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
             }
-        );
-        assert!(here.validate(peer, true, PeerPolicy::SameSession).is_err());
+            let _sandboxed = unsafe { OwnedHandle::from_raw_handle(sandboxed) };
+
+            let here = Session::read(token)?;
+            let peer = Session::read(sandboxed)?;
+            assert!(!here.restricted);
+            assert!(peer.restricted);
+            // Isolate the restriction check from any elevation difference.
+            let peer = Session {
+                elevated: here.elevated,
+                ..peer
+            };
+            assert!(
+                here == Session {
+                    restricted: false,
+                    ..peer
+                }
+            );
+            assert!(here.validate(peer, true, PeerPolicy::SameSession).is_err());
+        }
         Ok(())
     }
 

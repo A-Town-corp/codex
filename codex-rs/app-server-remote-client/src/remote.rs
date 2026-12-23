@@ -186,20 +186,8 @@ pub struct RemoteAppServerRequestHandle {
     pub platform_os: Option<String>,
 }
 
-enum SocketPeerPolicy {
-    ExplicitEndpoint,
-    #[cfg(windows)]
-    SameSession,
-}
-
 impl RemoteAppServerClient {
-    pub async fn connect(args: RemoteAppServerConnectArgs) -> IoResult<Self> {
-        Self::connect_with_policy(args, SocketPeerPolicy::ExplicitEndpoint).await
-    }
-
-    /// Connects to an implicitly discovered Windows daemon, verifying its peer
-    /// token before the WebSocket handshake or any session requests. The daemon must
-    /// share this process's user, logon, desktop session and elevation.
+    /// Connects to an implicitly discovered Windows daemon, which is always a Unix socket.
     #[cfg(windows)]
     pub async fn connect_local_daemon(args: RemoteAppServerConnectArgs) -> IoResult<Self> {
         if !matches!(args.endpoint, RemoteAppServerEndpoint::UnixSocket { .. }) {
@@ -208,13 +196,14 @@ impl RemoteAppServerClient {
                 "local daemon requires a Unix socket",
             ));
         }
-        Self::connect_with_policy(args, SocketPeerPolicy::SameSession).await
+        Self::connect(args).await
     }
 
-    async fn connect_with_policy(
-        args: RemoteAppServerConnectArgs,
-        peer_policy: SocketPeerPolicy,
-    ) -> IoResult<Self> {
+    /// Connects to any endpoint. On Windows, the process behind a Unix socket must share this
+    /// process's user, logon, desktop session and elevation, which is checked before the
+    /// WebSocket handshake. For a forwarded socket that process is the local SSH client, so run
+    /// it with the same privileges. TCP endpoints have no local peer to check.
+    pub async fn connect(args: RemoteAppServerConnectArgs) -> IoResult<Self> {
         let channel_capacity = args.channel_capacity.max(1);
         let initialize_params = args.initialize_params();
         match args.endpoint {
@@ -228,8 +217,7 @@ impl RemoteAppServerClient {
                     .await
             }
             RemoteAppServerEndpoint::UnixSocket { socket_path } => {
-                let (endpoint, stream) =
-                    connect_unix_socket_endpoint(socket_path, peer_policy).await?;
+                let (endpoint, stream) = connect_unix_socket_endpoint(socket_path).await?;
                 Self::connect_with_stream(channel_capacity, endpoint, stream, initialize_params)
                     .await
             }
@@ -835,7 +823,6 @@ async fn connect_websocket_endpoint(
 
 async fn connect_unix_socket_endpoint(
     socket_path: AbsolutePathBuf,
-    peer_policy: SocketPeerPolicy,
 ) -> IoResult<(String, WebSocketHandshake<UnixStream>)> {
     let endpoint = format!("unix://{}", socket_path.display());
     let request = websocket_request(UDS_WEBSOCKET_HANDSHAKE_URL).map_err(|err| {
@@ -857,11 +844,8 @@ async fn connect_unix_socket_endpoint(
                 "failed to connect to remote app server at `{endpoint}`: {err}"
             ))
         })?;
-    match peer_policy {
-        SocketPeerPolicy::ExplicitEndpoint => {}
-        #[cfg(windows)]
-        SocketPeerPolicy::SameSession => stream.ensure_same_session_peer()?,
-    }
+    #[cfg(windows)]
+    stream.ensure_same_session_peer()?;
     let websocket_config = remote_websocket_config();
     let stream = timeout(
         CONNECT_TIMEOUT,
@@ -1115,6 +1099,10 @@ fn websocket_close_error_is_already_closed(err: &TungsteniteError) -> bool {
         _ => false,
     }
 }
+#[cfg(all(test, windows))]
+#[path = "remote_peer_tests.rs"]
+mod peer_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;

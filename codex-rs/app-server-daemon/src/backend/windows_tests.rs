@@ -15,6 +15,51 @@ use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows_sys::Win32::System::Threading::DETACHED_PROCESS;
 use windows_sys::Win32::System::Threading::TerminateProcess;
 
+#[test]
+fn launch_requires_matching_privileges_in_both_directions() -> anyhow::Result<()> {
+    let standard = std::env::temp_dir().join("codex-home").join("daemon.pid");
+    let elevated = codex_uds::elevated_state_base()?.join("home/daemon.pid");
+    let allowed = |process_elevated, pid_file, is_server| {
+        super::ensure_launch_allowed(process_elevated, pid_file, is_server).is_ok()
+    };
+    for is_server in [false, true] {
+        assert!(allowed(false, &standard, is_server));
+        assert!(!allowed(false, &elevated, is_server));
+        assert!(!allowed(true, &standard, is_server));
+        assert_eq!(allowed(true, &elevated, is_server), is_server);
+    }
+    Ok(())
+}
+
+#[test]
+fn pinned_executable_can_launch_but_not_change() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let directory = temp.path().join("bin");
+    std::fs::create_dir(&directory)?;
+    let executable = directory.join("daemon.exe");
+    let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"));
+    std::fs::copy(system.join("System32/whoami.exe"), &executable)?;
+
+    let pin = super::pin_executable(&executable)?;
+    assert!(
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&executable)
+            .is_err()
+    );
+    assert!(std::fs::rename(&executable, temp.path().join("moved.exe")).is_err());
+    assert!(std::fs::rename(&directory, temp.path().join("moved")).is_err());
+    assert!(std::fs::remove_file(&executable).is_err());
+    let output = std::process::Command::new(&executable)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()?;
+    assert!(output.status.success());
+
+    drop(pin);
+    std::fs::rename(&executable, temp.path().join("moved.exe"))?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn captured_stdio_closes_while_child_is_alive() {
     const TEST: &str = "backend::windows::tests::captured_stdio_closes_while_child_is_alive";

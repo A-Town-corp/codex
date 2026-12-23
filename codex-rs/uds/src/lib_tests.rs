@@ -132,7 +132,7 @@ async fn private_directory_supports_extended_length_paths() {
 
 #[cfg(windows)]
 #[tokio::test]
-async fn private_directory_acl_is_user_only_and_inherited_by_files() {
+async fn private_directory_acl_is_exact_and_inherited_by_files() {
     let temp = tempfile::TempDir::new().expect("temp directory");
     let directory = temp.path().join("private");
     // Cover reusing an existing private directory as well as inheriting its DACL.
@@ -149,17 +149,19 @@ async fn private_directory_acl_is_user_only_and_inherited_by_files() {
     let output = std::process::Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", r#"
 $ErrorActionPreference = 'Stop'
-$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+# An elevated process must not trust its own user, who also runs standard processes.
+$expected = if ($env:CODEX_TEST_ELEVATED -eq 'true') { 'S-1-5-18 S-1-5-32-544' } else { [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
 $directory = Get-Acl -LiteralPath $env:CODEX_TEST_PRIVATE_DIRECTORY
 if (-not $directory.AreAccessRulesProtected) { throw 'directory inherits broad access' }
 foreach ($acl in @($directory, (Get-Acl -LiteralPath (Join-Path $env:CODEX_TEST_PRIVATE_DIRECTORY 'child')), (Get-Acl -LiteralPath (Join-Path $env:CODEX_TEST_PRIVATE_DIRECTORY 'socket')))) {
     $rules = @($acl.Access)
-    if ($rules.Count -ne 1) { throw 'unexpected access rules' }
-    if ($rules[0].IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value -ne $sid) { throw 'wrong user' }
-    if ($rules[0].AccessControlType -ne 'Allow') { throw 'user is denied access' }
+    $trustees = @($rules | ForEach-Object { $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } | Sort-Object) -join ' '
+    if ($trustees -ne $expected) { throw "unexpected access rules for $trustees" }
+    if (@($rules | Where-Object { $_.AccessControlType -ne 'Allow' }).Count -ne 0) { throw 'access is denied' }
 }
 "#])
         .env("CODEX_TEST_PRIVATE_DIRECTORY", &directory)
+        .env("CODEX_TEST_ELEVATED", is_elevated().expect("elevation").to_string())
         .output().expect("inspect ACLs");
     assert!(
         output.status.success(),

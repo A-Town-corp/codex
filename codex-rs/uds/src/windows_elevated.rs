@@ -75,24 +75,48 @@ pub fn validate_elevated_state_root(root: &Path) -> io::Result<()> {
     }
 }
 
-/// Whether `path` belongs to an elevated daemon. Always false in a standard process.
+/// Whether `path` is inside the administrator-owned base, whoever asks.
 pub fn is_elevated_state_path(path: &Path) -> io::Result<bool> {
-    Ok(elevated_levels(path)?.is_some())
+    Ok(levels_below(&elevated_state_base()?, path)?.is_some())
 }
 
-/// The directories from the administrator-owned base down to `path`, or None when the
-/// ordinary user-only policy applies.
+/// The directories an elevated process must find administrator-only before it uses `path`:
+/// every level from the base down, or just `path` when a caller named another location.
+/// None in a standard process, where the user-only policy applies.
 pub(super) fn elevated_levels(path: &Path) -> io::Result<Option<Vec<PathBuf>>> {
     if !crate::windows_peer::is_elevated()? {
         return Ok(None);
     }
-    levels_below(&elevated_state_base()?, path)
+    if let Some(levels) = levels_below(&elevated_state_base()?, path)? {
+        return Ok(Some(levels));
+    }
+    let path = plain_absolute(path)?;
+    let resolved = resolve_existing(&path)?;
+    if !matches!(
+        resolved.components().next(),
+        Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_))
+    ) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "elevated daemon path must be on a local drive",
+        ));
+    }
+    // Keep the caller's last component: validation refuses it if it is a link.
+    Ok(Some(vec![path]))
 }
 
 fn levels_below(base: &Path, path: &Path) -> io::Result<Option<Vec<PathBuf>>> {
     let path = plain_absolute(path)?;
-    let Ok(relative) = path.strip_prefix(base) else {
-        return Ok(None);
+    // The path as written comes first, so that a link inside the base is refused, not followed.
+    let resolved;
+    let relative = if let Some(relative) = strip_base(base, &path) {
+        relative
+    } else {
+        resolved = resolve_existing(&path)?;
+        let Some(relative) = strip_base(base, &resolved) else {
+            return Ok(None);
+        };
+        relative
     };
     let mut levels = vec![base.to_path_buf()];
     let mut level = base.to_path_buf();
@@ -107,6 +131,40 @@ fn levels_below(base: &Path, path: &Path) -> io::Result<Option<Vec<PathBuf>>> {
         levels.push(level.clone());
     }
     Ok(Some(levels))
+}
+
+/// Like `Path::strip_prefix`, but ignores ASCII case as Windows does.
+fn strip_base<'a>(base: &Path, path: &'a Path) -> Option<&'a Path> {
+    let mut components = path.components();
+    base.components()
+        .all(|expected| {
+            components.next().is_some_and(|component| {
+                component
+                    .as_os_str()
+                    .eq_ignore_ascii_case(expected.as_os_str())
+            })
+        })
+        .then_some(components.as_path())
+}
+
+/// Replaces the existing part of `path` by its real location. This removes short names,
+/// device prefixes, substituted drives and links. Returns `path` if no part of it exists.
+fn resolve_existing(path: &Path) -> io::Result<PathBuf> {
+    for ancestor in path.ancestors() {
+        match std::fs::canonicalize(ancestor) {
+            Ok(resolved) => {
+                let missing = path.strip_prefix(ancestor).map_err(io::Error::other)?;
+                return Ok(plain_absolute(&resolved)?.join(missing));
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            // Standard processes cannot open the administrator directories, only name them.
+            Err(err)
+                if err.kind() == io::ErrorKind::PermissionDenied
+                    && !crate::windows_peer::is_elevated()? => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(path.to_path_buf())
 }
 
 /// Creates missing levels, refusing any existing one that is not administrator-only.

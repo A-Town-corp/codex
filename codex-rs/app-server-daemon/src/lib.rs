@@ -378,6 +378,23 @@ struct Daemon {
     managed_codex_bin: PathBuf,
 }
 
+/// The server and updater PID files. Old CLIs must not mistake a daemon-owned installation
+/// for their backend. They never use the administrator daemon, whose record must have one
+/// name because any executable can start it.
+fn pid_file_names(
+    instance: DaemonInstance,
+    codex_home: &Path,
+    managed_codex_bin: &Path,
+) -> (&'static str, &'static str) {
+    if instance == DaemonInstance::Standard
+        && managed_codex_bin.starts_with(codex_home.join("packages/standalone"))
+    {
+        (LEGACY_PID_FILE_NAME, LEGACY_UPDATE_PID_FILE_NAME)
+    } else {
+        (DAEMON_PID_FILE_NAME, DAEMON_UPDATE_PID_FILE_NAME)
+    }
+}
+
 impl Daemon {
     fn from_environment() -> Result<Self> {
         Self::for_instance(DaemonInstance::current()?)
@@ -399,13 +416,8 @@ impl Daemon {
                 .and_then(std::fs::canonicalize)
                 .context("failed to resolve the running Codex executable")?,
         };
-        // Old CLIs must not mistake a daemon-owned installation for their backend.
         let (pid_file, update_pid_file) =
-            if managed_codex_bin.starts_with(codex_home.as_path().join("packages/standalone")) {
-                (LEGACY_PID_FILE_NAME, LEGACY_UPDATE_PID_FILE_NAME)
-            } else {
-                (DAEMON_PID_FILE_NAME, DAEMON_UPDATE_PID_FILE_NAME)
-            };
+            pid_file_names(instance, codex_home.as_path(), &managed_codex_bin);
         Ok(Self {
             instance,
             caller: Caller::LifecycleCommand,
@@ -446,11 +458,7 @@ impl Daemon {
             .parent()
             .and_then(Path::parent)
             .context("daemon settings path has no Codex home")?;
-        let (pid, updater) = if managed_codex_bin.starts_with(home.join("packages/standalone")) {
-            (LEGACY_PID_FILE_NAME, LEGACY_UPDATE_PID_FILE_NAME)
-        } else {
-            (DAEMON_PID_FILE_NAME, DAEMON_UPDATE_PID_FILE_NAME)
-        };
+        let (pid, updater) = pid_file_names(self.instance, home, &managed_codex_bin);
         Ok(Self {
             managed_codex_bin,
             pid_file: self.pid_file.with_file_name(pid),
@@ -1537,6 +1545,29 @@ mod tests {
         assert_eq!(
             serde_json::to_value(output).expect("serialize"),
             serde_json::to_value(bootstrap_output).expect("serialize")
+        );
+    }
+
+    #[test]
+    fn administrator_daemon_has_one_pid_file_for_every_executable() {
+        let home = std::path::Path::new("home");
+        let packaged = home.join("packages/standalone/current/bin/codex.exe");
+        let dedicated = (
+            super::DAEMON_PID_FILE_NAME,
+            super::DAEMON_UPDATE_PID_FILE_NAME,
+        );
+        for executable in [packaged.as_path(), std::path::Path::new("other/codex.exe")] {
+            assert_eq!(
+                super::pid_file_names(super::DaemonInstance::Elevated, home, executable),
+                dedicated
+            );
+        }
+        assert_eq!(
+            super::pid_file_names(super::DaemonInstance::Standard, home, &packaged),
+            (
+                super::LEGACY_PID_FILE_NAME,
+                super::LEGACY_UPDATE_PID_FILE_NAME
+            )
         );
     }
 
