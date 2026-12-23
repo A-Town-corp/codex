@@ -12,6 +12,11 @@
 
 - After a reconnect to the administrator daemon, reopen every running session of the terminal,
   not only the one on its screen. The others stop after 10 seconds today.
+- Reject elevated `--listen` socket paths outside the administrator directory, or keep the
+  directory pinned through bind. Only an explicitly chosen path is affected; plain `codex`
+  always uses the administrator directory.
+- Accept a running daemon after the system clock is set back. Its start time then looks later
+  than the lookup, so clients refuse it and new terminals run embedded until the clock catches up.
 - Include the administrator daemon's logs in feedback reports. They are read from `CODEX_HOME`.
 - Make two tests dependable. `restrictive_launcher_uses_embedded_if_daemon_cannot_start`
   sometimes captures the transcript header in the same line as the warning, also without the
@@ -25,6 +30,11 @@
 - Revisit the upstream custom provider if its snapshot gains plan progress.
 
 ## Done
+
+- 2026-12-23: Two outside models reviewed the three entries below and the sharing of MCP
+  connections. They found no way for sessions on one connection to mix approvals, sandbox
+  settings or tool filters. The two remaining path and clock items are listed under Next.
+  The socket, client, daemon and transport suites passed again, elevated.
 
 - 2026-12-23: Independently checked the two entries below. The 14 new regression tests and the
   changed directory access test fail when their fixes are reverted and pass with them. The
