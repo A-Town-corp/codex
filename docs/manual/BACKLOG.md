@@ -2,10 +2,10 @@
 
 ## Now
 
-- Verify the local control socket with real clients of opposite elevation.
-  A Windows socket denial before accept does not exercise the application check.
-- Before installing the router launcher: get an independent security review of the daemon
-  changes (the planned one did not run), repeat the README's five-session benchmark with
+- Verify the server's side of the control socket with a real client of opposite elevation.
+  A Windows socket denial before accept does not exercise the application check. The client's
+  side is covered by `remote_peer_tests.rs`, which starts a real standard server.
+- Before installing the router launcher: repeat the README's five-session benchmark with
   real terminals on a release build, and answer one approval in the installed dock.
 
 ## Next
@@ -13,6 +13,10 @@
 - After a reconnect to the administrator daemon, reopen every running session of the terminal,
   not only the one on its screen. The others stop after 10 seconds today.
 - Include the administrator daemon's logs in feedback reports. They are read from `CODEX_HOME`.
+- Make two tests dependable. `restrictive_launcher_uses_embedded_if_daemon_cannot_start`
+  sometimes captures the transcript header in the same line as the warning, also without the
+  2026-12-23 changes. `socket_validation_rejects_broad_acl_without_repairing_it` cannot
+  prepare its directory without administrator privileges.
 - Implement and exercise the fork build workflow and custom artifact updater
   described in [UPDATES.md](UPDATES.md).
 
@@ -22,6 +26,11 @@
 
 ## Done
 
+- 2026-12-23: Independently checked the two entries below. The 14 new regression tests and the
+  changed directory access test fail when their fixes are reverted and pass with them. The
+  socket, transport, daemon and client tests, the thread environment and recovery tests, and
+  the real-terminal suites ran with and without administrator privileges. Only the two tests listed under Next and
+  `windows_terminal_reports_exit_before_closing_the_console` failed.
 - 2026-12-23: Only connections that were sent a request can answer it, also for requests to
   every client, and a closed connection loses that right. A prediction fork uses the
   environment its client sends. An interrupted turn stays interrupted when its terminal does
