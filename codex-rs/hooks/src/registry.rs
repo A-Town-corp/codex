@@ -101,6 +101,17 @@ pub struct Hooks {
     plugin_hook_load_warnings: Arc<[String]>,
 }
 
+fn client_environment(config: &HooksConfig) -> Option<Arc<Vec<(OsString, OsString)>>> {
+    let environment = config.client_environment.as_ref()?;
+    Some(Arc::new(
+        environment
+            .0
+            .iter()
+            .map(|(name, value)| (name.into(), value.into()))
+            .collect(),
+    ))
+}
+
 impl Hooks {
     /// Bind this session's hook runtime and output files to its thread, rejecting unloadable
     /// required managed hooks.
@@ -110,14 +121,8 @@ impl Hooks {
         mcp_executor: Arc<dyn HookMcpExecutor>,
     ) -> anyhow::Result<(Self, Receiver<codex_protocol::protocol::HookCompletedEvent>)> {
         let (result_sender, result_receiver) = async_channel::unbounded();
-        let environment = Arc::new(match &config.client_environment {
-            Some(environment) => environment
-                .0
-                .iter()
-                .map(|(name, value)| (name.into(), value.into()))
-                .collect(),
-            None => std::env::vars_os().collect(),
-        });
+        let environment =
+            client_environment(&config).unwrap_or_else(|| Arc::new(std::env::vars_os().collect()));
         let hooks = Self::from_config(config, mcp_executor, Arc::clone(&environment), |shell| {
             CommandHookRuntime::new(shell, environment, thread_id, result_sender)
         });
@@ -129,11 +134,13 @@ impl Hooks {
 
     /// Preserve in-flight background hooks while applying a refreshed configuration.
     pub fn reconfigured(&self, config: HooksConfig) -> Self {
+        let environment =
+            client_environment(&config).unwrap_or_else(|| Arc::clone(&self.environment));
         Self::from_config(
             config,
             Arc::clone(&self.engine.mcp_executor),
-            Arc::clone(&self.environment),
-            |shell| self.engine.command_runtime.reconfigured(shell),
+            Arc::clone(&environment),
+            |shell| self.engine.command_runtime.reconfigured(shell, environment),
         )
     }
 

@@ -28,6 +28,10 @@ pub struct InterruptedTurn {
     /// Only local execution with thread-owned configuration can continue automatically.
     /// Older snapshots without this identity are reloaded without continuation.
     pub local_environment: Option<codex_app_server_protocol::ThreadEnvironment>,
+    /// The turn ran with its client's environment. That can hold secrets, so it is not saved
+    /// and the turn waits for the client to bring it back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub client_environment: bool,
 }
 
 // Old servers accept the array and skip this non-thread entry during best-effort

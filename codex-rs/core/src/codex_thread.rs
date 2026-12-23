@@ -36,6 +36,7 @@ use codex_protocol::RequestCountry;
 use codex_protocol::ThreadId;
 use codex_protocol::ToolName;
 use codex_protocol::config_types::ApprovalsReviewer;
+use codex_protocol::config_types::ClientEnvironment;
 use codex_protocol::config_types::CollaborationMode;
 use codex_protocol::config_types::Personality;
 use codex_protocol::config_types::ReasoningSummary;
@@ -1731,6 +1732,12 @@ impl CodexThread {
     /// host provider's failure is returned rather than treated as absent evidence.
     pub async fn guardian_root_snapshot(&self) -> CodexResult<Option<GuardianRootSnapshot>> {
         self.session.guardian_root_snapshot().await
+    }
+
+    /// Gives a thread that was restored without its client the environment of the client that
+    /// takes it over. Returns false if a client already supplied one.
+    pub async fn adopt_client_environment(&self, environment: ClientEnvironment) -> bool {
+        self.session.adopt_client_environment(environment).await
     }
 
     /// Refresh the thread's layer-backed user config state from a caller-supplied

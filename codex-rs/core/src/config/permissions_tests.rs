@@ -52,6 +52,38 @@ fn active_arg0_helper_dir_selects_only_the_first_session_alias_directory() -> an
 }
 
 #[test]
+fn a_client_path_uses_only_the_helper_directory_of_this_process() -> anyhow::Result<()> {
+    let home = TempDir::new()?;
+    let helpers = home
+        .path()
+        .join("tmp")
+        .join(format!("arg0-{}", std::env::consts::OS));
+    let own = helpers.join("codex-arg0-own");
+    let tools = home.path().join("tools");
+    let path_of = |entries: &[&Path]| -> anyhow::Result<String> {
+        std::env::join_paths(entries)?
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("test paths are Unicode"))
+    };
+    let name = if cfg!(windows) { "Path" } else { "PATH" };
+    let client = path_of(&[&helpers.join("codex-arg0-client"), &tools])?;
+    let environment = ClientEnvironment([(name.to_string(), client)].into());
+
+    let mut replaced = environment.clone();
+    replace_arg0_helper_dir(
+        home.path(),
+        &mut replaced,
+        Some(AbsolutePathBuf::from_absolute_path(&own)?),
+    );
+    assert_eq!(replaced.0[name], path_of(&[&own, &tools])?);
+
+    let mut removed = environment;
+    replace_arg0_helper_dir(home.path(), &mut removed, /*own*/ None);
+    assert_eq!(removed.0[name], path_of(&[&tools])?);
+    Ok(())
+}
+
+#[test]
 fn windows_verbatim_path_prefix_does_not_count_as_glob_syntax() {
     assert!(!contains_glob_chars_for_platform(
         r"\\?\D:\c\x\worktrees\2508\swift-base",

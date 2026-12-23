@@ -863,28 +863,59 @@ impl MessageProcessor {
         &self,
         mut snapshot: codex_app_server_transport::daemon_recovery::RecoverySnapshot,
     ) {
+        let mut awaiting_clients = Vec::new();
         for thread_id in snapshot.loaded {
-            let Ok(_permit) = self.turn_admission.admit() else {
-                break;
-            };
-            if let Err(err) = self
-                .thread_processor
-                .thread_resume(
-                    ThreadResumeTarget::DaemonRecovery(snapshot.interrupted.remove(&thread_id)),
-                    codex_app_server_protocol::ThreadResumeParams {
-                        thread_id: thread_id.clone(),
-                        exclude_turns: true,
-                        ..Default::default()
-                    },
-                    /*app_server_client_name*/ None,
-                    /*app_server_client_version*/ None,
-                    ClientMcpExtensions::default(),
-                )
-                .await
-            {
-                tracing::warn!(code = err.code, "failed to restore saved daemon thread");
+            let saved = snapshot.interrupted.remove(&thread_id);
+            if let Some(saved) = saved.as_ref().filter(|saved| saved.client_environment) {
+                awaiting_clients.push((thread_id.clone(), saved.clone()));
+            }
+            if !self.restore_daemon_thread(thread_id, saved).await {
+                return;
             }
         }
+        // Do not hold an admission permit here: waiting must not delay a shutdown.
+        futures::future::join_all(awaiting_clients.into_iter().map(
+            |(thread_id, saved)| async move {
+                if self
+                    .thread_processor
+                    .wait_for_recovery_client(&thread_id)
+                    .await
+                {
+                    self.restore_daemon_thread(thread_id, Some(saved)).await;
+                }
+            },
+        ))
+        .await;
+    }
+
+    /// Loads a saved thread, or continues its interrupted turn if it is already loaded.
+    /// Returns false once the server no longer admits work.
+    async fn restore_daemon_thread(
+        &self,
+        thread_id: String,
+        interrupted: Option<codex_app_server_transport::daemon_recovery::InterruptedTurn>,
+    ) -> bool {
+        let Ok(_permit) = self.turn_admission.admit() else {
+            return false;
+        };
+        if let Err(err) = self
+            .thread_processor
+            .thread_resume(
+                ThreadResumeTarget::DaemonRecovery(interrupted),
+                codex_app_server_protocol::ThreadResumeParams {
+                    thread_id,
+                    exclude_turns: true,
+                    ..Default::default()
+                },
+                /*app_server_client_name*/ None,
+                /*app_server_client_version*/ None,
+                ClientMcpExtensions::default(),
+            )
+            .await
+        {
+            tracing::warn!(code = err.code, "failed to restore saved daemon thread");
+        }
+        true
     }
 
     pub(crate) async fn finish_json_initialize(

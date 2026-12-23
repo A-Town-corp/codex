@@ -12,6 +12,7 @@ use codex_app_server_protocol::RequestId;
 use codex_app_server_protocol::ThreadStartResponse;
 use codex_app_server_transport::daemon_recovery;
 use codex_app_server_transport::daemon_recovery_file_path;
+use codex_app_server_transport::daemon_state_root;
 use codex_protocol::protocol::EventMsg;
 use codex_rollout::RolloutRecorder;
 use codex_uds::UnixStream;
@@ -21,7 +22,9 @@ use futures::SinkExt;
 use futures::StreamExt;
 use pretty_assertions::assert_eq;
 use serde_json::json;
+use std::collections::HashMap;
 use std::path::Path;
+use std::path::PathBuf;
 #[cfg(unix)]
 use std::process::Command as StdCommand;
 use std::process::Stdio;
@@ -36,6 +39,42 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::client_async;
 use tokio_tungstenite::tungstenite::Message;
 
+/// Where the managed daemon of this test's own privilege keeps its state. Administrators keep
+/// it outside the home, in a directory that only they may prepare.
+pub(super) struct DaemonState {
+    root: PathBuf,
+    outside_home: bool,
+}
+
+impl DaemonState {
+    pub(super) async fn prepare(home: &Path) -> Result<Self> {
+        let root = daemon_state_root(home)?;
+        let outside_home = root != home;
+        if outside_home {
+            codex_uds::prepare_private_socket_directory(root.join("app-server-daemon")).await?;
+        }
+        Ok(Self { root, outside_home })
+    }
+
+    pub(super) fn is_administrator_only(&self) -> bool {
+        self.outside_home
+    }
+
+    fn recovery_file(&self) -> PathBuf {
+        daemon_recovery_file_path(&self.root)
+    }
+}
+
+impl Drop for DaemonState {
+    fn drop(&mut self) {
+        if self.outside_home
+            && let Err(err) = std::fs::remove_dir_all(&self.root)
+        {
+            eprintln!("could not remove {}: {err}", self.root.display());
+        }
+    }
+}
+
 #[tokio::test]
 async fn managed_restart_resumes_loaded_threads_and_goal_without_client() -> Result<()> {
     let home = TempDir::new()?;
@@ -48,7 +87,8 @@ async fn managed_restart_resumes_loaded_threads_and_goal_without_client() -> Res
     .await;
     create_config_toml(home.path(), mock.uri(), "never")?;
     let socket_path = home.path().join("control/server.sock");
-    let recovery_file = daemon_recovery_file_path(home.path());
+    let state = DaemonState::prepare(home.path()).await?;
+    let recovery_file = state.recovery_file();
     std::fs::create_dir_all(recovery_file.parent().context("snapshot parent")?)?;
     std::fs::write(&recovery_file, "invalid JSON")?;
     let mut server = spawn_server(home.path(), &socket_path)?;
@@ -198,6 +238,7 @@ async fn managed_force_shutdown_exits_with_active_work() -> Result<()> {
         start_streaming_sse_server(vec![vec![stream_chunk(Some(response_gate), "Done")?]]).await;
     create_config_toml(home.path(), mock.uri(), "never")?;
     let socket_path = home.path().join("control/server.sock");
+    let _state = DaemonState::prepare(home.path()).await?;
     let mut server = spawn_server(home.path(), &socket_path)?;
     let mut client = connect_default_daemon_client(&socket_path).await?;
     let thread = start_thread(&mut client, /*id*/ 2, json!({})).await?;
@@ -266,6 +307,7 @@ async fn managed_shutdown_skips_nonpersistent_threads_and_tolerates_save_failure
         )?
     };
     let socket_path = home.path().join("control/server.sock");
+    let state = DaemonState::prepare(home.path()).await?;
     let mut server = spawn_server(home.path(), &socket_path)?;
     let mut client = connect_default_daemon_client(&socket_path).await?;
     if matches!(scenario, SnapshotScenario::Ephemeral) {
@@ -285,7 +327,7 @@ async fn managed_shutdown_skips_nonpersistent_threads_and_tolerates_save_failure
         )
         .await?;
     }
-    let path = daemon_recovery_file_path(home.path());
+    let path = state.recovery_file();
     if matches!(scenario, SnapshotScenario::WriteFailure) {
         std::fs::create_dir_all(&path)?;
     } else if matches!(scenario, SnapshotScenario::Archived) {
@@ -334,6 +376,7 @@ async fn managed_shutdown_preserves_admitted_resume() -> Result<()> {
         /*git_info*/ None,
     )?;
     let socket = home.path().join("control/server.sock");
+    let state = DaemonState::prepare(home.path()).await?;
     let mut server = spawn_server(home.path(), &socket)?;
     let mut client = connect_default_daemon_client(&socket).await?;
     client
@@ -353,13 +396,13 @@ async fn managed_shutdown_preserves_admitted_resume() -> Result<()> {
     .context("required MCP initialization did not begin")?;
     request_shutdown(&server, &socket).await?;
     assert_still_running(&mut server, "shutdown must wait for the admitted resume").await;
-    assert!(!daemon_recovery_file_path(home.path()).exists());
+    assert!(!state.recovery_file().exists());
     release
         .send(())
         .expect("release required MCP initialization");
     wait_success(&mut server).await?;
     assert_eq!(
-        daemon_recovery::read_candidates(&daemon_recovery_file_path(home.path()))?,
+        daemon_recovery::read_candidates(&state.recovery_file())?,
         [id].into(),
     );
     Ok(())
@@ -488,6 +531,7 @@ async fn managed_restart_preserves_child_result_received_during_drain() -> Resul
         ),
     )?;
     let socket = home.path().join("control/server.sock");
+    let _state = DaemonState::prepare(home.path()).await?;
     let mut server = spawn_server(home.path(), &socket)?;
     let mut client = connect_default_daemon_client(&socket).await?;
     let parent = start_thread(&mut client, /*id*/ 2, json!({}))
@@ -614,6 +658,165 @@ async fn managed_restart_preserves_child_result_received_during_drain() -> Resul
     Ok(())
 }
 
+/// A restarted daemon has lost the environment of an interrupted turn. The turn must wait for
+/// the terminal that brings it back, and the rest of the session must keep it.
+#[tokio::test]
+async fn a_terminal_brings_its_environment_back_to_a_recovered_turn() -> Result<()> {
+    use core_test_support::responses;
+
+    let variable = if cfg!(windows) {
+        "$env:PANE_NAME"
+    } else {
+        "$PANE_NAME"
+    };
+    let command = |id: &str| -> Result<String> {
+        let arguments = json!({
+            "cmd": format!("echo \"command-{variable}-end\""),
+            "yield_time_ms": 10_000,
+        });
+        Ok(responses::sse(vec![
+            responses::ev_response_created(id),
+            responses::ev_function_call(id, "exec_command", &arguments.to_string()),
+            responses::ev_completed(id),
+        ]))
+    };
+    let home = TempDir::new()?;
+    let (_hold_original, original_gate) = oneshot::channel();
+    let (release_recovered, recovered_gate) = oneshot::channel();
+    let (mock, _completions) = start_streaming_sse_server(vec![
+        vec![stream_chunk(Some(original_gate), "Original")?],
+        vec![StreamingSseChunk {
+            gate: Some(recovered_gate),
+            body: command("recovered-command")?,
+        }],
+        vec![stream_chunk(/*gate*/ None, "Recovered")?],
+        vec![stream_chunk(/*gate*/ None, "Next")?],
+    ])
+    .await;
+    create_config_toml(home.path(), mock.uri(), "never")?;
+    let config = home.path().join("config.toml");
+    let contents = std::fs::read_to_string(&config)?;
+    std::fs::write(
+        &config,
+        format!(
+            "{}\n[features]\nhooks = true\n[[hooks.UserPromptSubmit]]\n\
+             [[hooks.UserPromptSubmit.hooks]]\ntype = \"command\"\n\
+             command = 'echo \"hook-{variable}-end\"'\n",
+            contents.replace("\"read-only\"", "\"danger-full-access\""),
+        ),
+    )?;
+    let capabilities = || InitializeCapabilities {
+        experimental_api: true,
+        ..Default::default()
+    };
+    let mut pane_environment: HashMap<String, String> = std::env::vars().collect();
+    pane_environment.insert("PANE_NAME".into(), "pane".into());
+    let server_environment = [("PANE_NAME", "server")];
+    let socket = home.path().join("control/server.sock");
+    let state = DaemonState::prepare(home.path()).await?;
+    let mut server = spawn_server_with_env(home.path(), &socket, &server_environment)?;
+    let mut client = connect_daemon_client(&socket, capabilities()).await?;
+    let hooks = request(
+        &mut client,
+        /*id*/ 2,
+        "hooks/list",
+        json!({"cwds":[home.path()]}),
+    )
+    .await?;
+    let hook = &hooks["data"][0]["hooks"][0];
+    let key = hook["key"].as_str().context("hook key")?;
+    let trusted = json!({key: {"trusted_hash": hook["currentHash"]}});
+    request(
+        &mut client,
+        /*id*/ 3,
+        "config/batchWrite",
+        json!({
+            "edits":[{"keyPath":"hooks.state","value":trusted,"mergeStrategy":"upsert"}],
+            "reloadUserConfig":true
+        }),
+    )
+    .await?;
+    let id = start_thread(
+        &mut client,
+        /*id*/ 4,
+        json!({"clientEnvironment":pane_environment}),
+    )
+    .await?
+    .thread
+    .id;
+    start_turn(&mut client, /*id*/ 5, &id).await?;
+    wait_for_requests(&mock, /*count*/ 1).await?;
+    request_shutdown(&server, &socket).await?;
+    timeout(DEFAULT_READ_TIMEOUT, async {
+        while !state.recovery_file().exists() {
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await?;
+    request_shutdown(&server, &socket).await?;
+    wait_success(&mut server).await?;
+
+    let mut successor = spawn_server_with_env(home.path(), &socket, &server_environment)?;
+    let mut client = connect_daemon_client(&socket, capabilities()).await?;
+    // Resume waits for the restore, so the thread is loaded and its turn awaits this client.
+    let mut resume = json!({"threadId":id,"excludeTurns":true});
+    resume["clientEnvironment"] = json!(pane_environment);
+    request(&mut client, /*id*/ 2, "thread/resume", resume.clone()).await?;
+    // A second terminal that joins must not take the environment over.
+    let mut other = connect_daemon_client(&socket, capabilities()).await?;
+    pane_environment.insert("PANE_NAME".into(), "other".into());
+    resume["clientEnvironment"] = json!(pane_environment);
+    request(&mut other, /*id*/ 2, "thread/resume", resume).await?;
+    wait_for_requests(&mock, /*count*/ 2).await?;
+    release_recovered
+        .send(())
+        .expect("recovered turn is waiting");
+    wait_for_requests(&mock, /*count*/ 3).await?;
+    // Wait until the recovered turn ends, then start another.
+    timeout(DEFAULT_READ_TIMEOUT, async {
+        while request(
+            &mut client,
+            /*id*/ 3,
+            "thread/read",
+            json!({"threadId":id,"includeTurns":false}),
+        )
+        .await?["thread"]["status"]["type"]
+            != "idle"
+        {
+            sleep(Duration::from_millis(25)).await;
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await??;
+    start_turn(&mut client, /*id*/ 4, &id).await?;
+    wait_for_requests(&mock, /*count*/ 4).await?;
+    let bodies: Vec<String> = mock
+        .requests()
+        .await
+        .iter()
+        .map(|body| String::from_utf8_lossy(body).into_owned())
+        .collect();
+    successor.kill().await?;
+    for name in ["server", "other"] {
+        for body in &bodies {
+            assert!(
+                !body.contains(&format!("command-{name}-end"))
+                    && !body.contains(&format!("hook-{name}-end")),
+                "environment of {name} was used: {body}"
+            );
+        }
+    }
+    assert!(bodies[2].contains("command-pane-end"), "{}", bodies[2]);
+    // The first prompt ran the hook before the restart, so only a second run proves the fix.
+    let hook_runs = |body: &str| body.matches("hook-pane-end").count();
+    assert!(
+        hook_runs(&bodies[3]) > hook_runs(&bodies[2]),
+        "{}",
+        bodies[3]
+    );
+    Ok(())
+}
+
 async fn wait_success(server: &mut Child) -> Result<()> {
     anyhow::ensure!(
         timeout(Duration::from_secs(10), server.wait())
@@ -654,6 +857,7 @@ async fn managed_shutdown_records_interrupted_turn(outcome: &str) -> Result<()> 
     .await;
     create_config_toml(home.path(), mock.uri(), "never")?;
     let socket = home.path().join("control/server.sock");
+    let state = DaemonState::prepare(home.path()).await?;
     let mut server = spawn_server(home.path(), &socket)?;
     let mut client = connect_daemon_client(
         &socket,
@@ -735,7 +939,7 @@ async fn managed_shutdown_records_interrupted_turn(outcome: &str) -> Result<()> 
         _ => unreachable!(),
     }
     request_shutdown(&server, &socket).await?;
-    let path = daemon_recovery_file_path(home.path());
+    let path = state.recovery_file();
     timeout(DEFAULT_READ_TIMEOUT, async {
         while !path.exists() {
             sleep(Duration::from_millis(25)).await;
@@ -753,6 +957,7 @@ async fn managed_shutdown_records_interrupted_turn(outcome: &str) -> Result<()> 
                 service_tier: Some("default".into()),
                 cyber_access_program: None,
                 local_environment,
+                client_environment: false,
             },
         )]
         .into()
@@ -1025,6 +1230,14 @@ pub(super) async fn connect_daemon_client(
 }
 
 pub(super) fn spawn_server(home: &Path, socket_path: &Path) -> Result<Child> {
+    spawn_server_with_env(home, socket_path, &[])
+}
+
+fn spawn_server_with_env(
+    home: &Path,
+    socket_path: &Path,
+    environment: &[(&str, &str)],
+) -> Result<Child> {
     let binary = codex_utils_cargo_bin::cargo_bin("codex-app-server")?;
     Ok(Command::new(binary)
         .args(["--listen", &format!("unix://{}", socket_path.display())])
@@ -1041,6 +1254,7 @@ pub(super) fn spawn_server(home: &Path, socket_path: &Path) -> Result<Child> {
             codex_app_server_transport::DAEMON_SHUTDOWN_SOCKET_ENV,
             socket_path,
         )
+        .envs(environment.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

@@ -4,11 +4,15 @@
 
 - Verify the local control socket with real clients of opposite elevation.
   A Windows socket denial before accept does not exercise the application check.
-- Before installing the router launcher: add per-client approval ownership and per-thread
-  environment variables, and benchmark five sessions against trimmed MCP settings.
+- Before installing the router launcher: benchmark five sessions of a release build with the
+  real MCP settings, against trimmed MCP settings without a daemon, and answer one approval
+  in the installed dock.
 
 ## Next
 
+- After a reconnect to the administrator daemon, reopen every running session of the terminal,
+  not only the one on its screen. The others stop after 10 seconds today.
+- Include the administrator daemon's logs in feedback reports. They are read from `CODEX_HOME`.
 - Implement and exercise the fork build workflow and custom artifact updater
   described in [UPDATES.md](UPDATES.md).
 
@@ -17,6 +21,14 @@
 - Revisit the upstream custom provider if its snapshot gains plan progress.
 
 ## Done
+
+- 2026-12-23: An interrupted turn now waits for its terminal after a daemon restart, so its
+  commands and hooks run with that terminal's environment. The regression test failed before
+  the fix because the daemon's environment was used. Live elevated terminals kept the cost
+  footer and answered approvals from separate docks. The managed daemon recovery tests also
+  pass when elevated. See the README for the five-terminal benchmark.
+- 2026-12-22: Approvals belong to the clients that received them, each terminal brings its
+  own environment, and closed administrator terminals leave no work behind.
 
 - 2026-12-22: Plain `codex` attaches elevated terminals to the administrator daemon. In a
   test with real terminals, two simultaneous launches shared one daemon and one MCP

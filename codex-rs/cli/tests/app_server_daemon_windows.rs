@@ -306,6 +306,10 @@ async fn elevated_daemon_serves_only_its_own_build_from_administrator_state() ->
     Ok(())
 }
 
+fn local_app_data(home: &Path, pane: &str) -> PathBuf {
+    home.join("local-app-data").join(pane)
+}
+
 /// A real Codex TUI in its own pseudoterminal, started the way an administrator types `codex`.
 struct Terminal {
     session: codex_utils_pty::ProcessHandle,
@@ -315,6 +319,9 @@ struct Terminal {
 impl Terminal {
     async fn open(state: &ElevatedState, cwd: &Path, pane: &str, args: &[&str]) -> Result<Self> {
         let mut env: HashMap<String, String> = std::env::vars().collect();
+        // Approvals must never reach the operator's own dock.
+        let local_app_data = local_app_data(&state.home, pane);
+        std::fs::create_dir_all(&local_app_data)?;
         for key in [
             "CODEX_EXEC_SERVER_URL",
             "CODEX_ACCESS_TOKEN",
@@ -330,6 +337,7 @@ impl Terminal {
                 ("NO_PROXY", "127.0.0.1,localhost"),
                 ("TERM", "xterm-256color"),
                 ("PANE_NAME", pane),
+                ("LOCALAPPDATA", local_app_data.to_string_lossy().as_ref()),
             ]
             .map(|(key, value)| (key.to_string(), value.to_string())),
         );
@@ -374,6 +382,14 @@ impl Terminal {
             session: spawned.session,
             output,
         })
+    }
+
+    fn screen(&self) -> String {
+        let mut screen = vt100::Parser::new(
+            /*rows*/ 40, /*cols*/ 120, /*scrollback_len*/ 0,
+        );
+        screen.process(self.output().as_bytes());
+        screen.screen().contents()
     }
 
     fn output(&self) -> String {
@@ -526,7 +542,14 @@ impl SharedHome {
 
     /// Makes the model answer the turn containing `prompt` with one shell command.
     async fn run_on(&self, prompt: &'static str, command: &str) {
-        let arguments = serde_json::json!({ "cmd": command, "yield_time_ms": 10_000 });
+        self.call_on(
+            prompt,
+            serde_json::json!({ "cmd": command, "yield_time_ms": 10_000 }),
+        )
+        .await;
+    }
+
+    async fn call_on(&self, prompt: &'static str, arguments: Value) {
         let call = core_test_support::responses::ev_function_call(
             prompt,
             "exec_command",
@@ -562,6 +585,158 @@ impl SharedHome {
 }
 
 const LIMIT: Duration = Duration::from_secs(120);
+
+/// Private memory in MiB and number of the live processes that run `executable`.
+fn private_memory(executable: &Path) -> Result<(u64, usize)> {
+    let output = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command"])
+        .arg(r"$plain = { param($path) $path -replace '^\\\\\?\\', '' }; Get-CimInstance Win32_Process | Where-Object { (& $plain $_.ExecutablePath) -eq (& $plain $env:MEASURED) } | ForEach-Object PrivatePageCount")
+        .env("MEASURED", executable)
+        .output()?;
+    ensure!(output.status.success(), "process query failed");
+    let sizes = String::from_utf8(output.stdout)?
+        .split_whitespace()
+        .map(str::parse::<u64>)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((sizes.iter().sum::<u64>() / (1024 * 1024), sizes.len()))
+}
+
+/// Prints what five concurrent terminals cost with and without the shared daemon. The small
+/// fixture stands in for one MCP server, so real servers save more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "benchmark: starts ten terminals"]
+async fn five_elevated_terminals_use_less_memory_with_the_daemon() -> Result<()> {
+    if !codex_app_server_daemon::is_elevated()? {
+        eprintln!("requires an elevated Windows runner");
+        return Ok(());
+    }
+    let prompts = ["prompt-a", "prompt-b", "prompt-c", "prompt-d", "prompt-e"];
+    let mut totals = Vec::new();
+    for (mode, arguments, workers) in [
+        ("embedded", vec!["--no-daemon"], prompts.len()),
+        ("daemon", Vec::new(), 1),
+    ] {
+        let home = SharedHome::new().await?;
+        let mut terminals = Vec::new();
+        for prompt in prompts {
+            let mut arguments = arguments.clone();
+            arguments.push(prompt);
+            let terminal = home.open(&arguments).await?;
+            home.served(&terminal, prompt).await?;
+            terminals.push(terminal);
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let (codex, codex_count) = private_memory(&home.state.codex)?;
+        let (worker, worker_count) = private_memory(&home.worker)?;
+        println!(
+            "{mode}: {codex} MiB in {codex_count} codex processes, {worker} MiB in {worker_count} MCP workers"
+        );
+        assert_eq!(worker_count, workers, "{mode}");
+        totals.push(codex + worker);
+        for terminal in &terminals {
+            terminal.quit().await?;
+        }
+    }
+    ensure!(totals[1] < totals[0], "{totals:?}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn elevated_terminals_keep_their_cost_footer_and_dock_approvals() -> Result<()> {
+    if !codex_app_server_daemon::is_elevated()? {
+        eprintln!("requires an elevated Windows runner");
+        return Ok(());
+    }
+    let home = SharedHome::new().await?;
+    let config = home.state.home.join("config.toml");
+    let mut contents: toml::Table = std::fs::read_to_string(&config)?.parse()?;
+    contents.insert("model".into(), "gpt-5.4".into());
+    contents.insert("approval_policy".into(), "on-request".into());
+    contents.insert(
+        "tui".into(),
+        toml::toml! { status_line = ["local-token-cost"] }.into(),
+    );
+    std::fs::write(&config, toml::to_string(&contents)?)?;
+
+    // 100,000 input tokens at $2.50 per million.
+    Mock::given(wiremock::matchers::method("POST"))
+        .and(|request: &wiremock::Request| {
+            String::from_utf8_lossy(&request.body).contains("priced-prompt")
+        })
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(core_test_support::responses::sse(vec![
+                    core_test_support::responses::ev_response_created("priced"),
+                    core_test_support::responses::ev_assistant_message("priced", "done"),
+                    core_test_support::responses::ev_completed_with_tokens("priced", 100_000),
+                ])),
+        )
+        .with_priority(1)
+        .mount(&home.server)
+        .await;
+    let priced = home.open(&["priced-prompt"]).await?;
+    eventually("the cost footer", LIMIT, async || {
+        Ok(priced.screen().contains("API est ~$0.25").then_some(()))
+    })
+    .await
+    .with_context(|| priced.screen())?;
+
+    // Each terminal has its own dock. Only the user interface of the dock is a stand-in.
+    let mut terminals = Vec::new();
+    for (pane, prompt, decision) in [
+        ("accepting", "accepted-prompt", "accept"),
+        ("declining", "declined-prompt", "decline"),
+    ] {
+        let alerts = local_app_data(&home.state.home, pane).join("RemainingQuotaDock/alerts");
+        std::fs::create_dir_all(&alerts)?;
+        std::fs::write(alerts.join("manual-approvals.enabled"), "")?;
+        std::fs::write(
+            alerts.join("dock-alert.ps1"),
+            format!("[Console]::In.ReadToEnd() | Set-Content card.json\nWrite-Output {decision}"),
+        )?;
+        let marker = home.project.join(pane);
+        home.call_on(
+            prompt,
+            serde_json::json!({
+                "cmd": format!("Set-Content -LiteralPath '{}' -Value ran", marker.display()),
+                "yield_time_ms": 10_000,
+                "sandbox_permissions": "require_escalated",
+                "justification": "Test approval request.",
+            }),
+        )
+        .await;
+        let terminal = home.open_pane(pane, &[prompt]).await?;
+        eventually("the dock card", LIMIT, async || {
+            let card = std::fs::read_to_string(alerts.join("card.json")).unwrap_or_default();
+            Ok(card.contains(pane).then_some(()))
+        })
+        .await
+        .with_context(|| terminal.screen())?;
+        terminals.push((terminal, marker));
+    }
+    let (accepting, accepted) = &terminals[0];
+    eventually("the accepted command", LIMIT, async || {
+        Ok(accepted.exists().then_some(()))
+    })
+    .await
+    .with_context(|| accepting.screen())?;
+    let (declining, declined) = &terminals[1];
+    // The terminal takes another turn only after the dock settled its approval.
+    eventually("a turn after the declined command", LIMIT, async || {
+        declining.enter("after-decline").await?;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        model_saw(&home.server, "after-decline").await
+    })
+    .await
+    .with_context(|| declining.screen())?;
+    ensure!(!declined.exists(), "a declined command ran");
+    ensure!(home.daemon_pid().is_some(), "no daemon was used");
+    for terminal in [&priced, accepting, declining] {
+        terminal.quit().await?;
+    }
+    Ok(())
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn elevated_terminals_share_one_daemon_and_worker_until_the_last_one_exits() -> Result<()> {
@@ -740,13 +915,8 @@ async fn elevated_terminal_runs_embedded_with_a_warning_beside_another_build() -
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     eventually("the fallback warning", LIMIT, async || {
-        let mut screen = vt100::Parser::new(
-            /*rows*/ 40, /*cols*/ 120, /*scrollback_len*/ 0,
-        );
-        screen.process(terminal.output().as_bytes());
-        let shown = screen
+        let shown = terminal
             .screen()
-            .contents()
             .contains("Running without the administrator background server");
         Ok(shown.then_some(()))
     })

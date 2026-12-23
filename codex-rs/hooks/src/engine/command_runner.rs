@@ -101,11 +101,15 @@ impl CommandHookRuntime {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    pub(crate) fn reconfigured(&self, shell: CommandShell) -> Self {
+    pub(crate) fn reconfigured(
+        &self,
+        shell: CommandShell,
+        environment: Arc<Vec<(OsString, OsString)>>,
+    ) -> Self {
         Self {
             environment_executor: self.environment_executor.clone(),
             shell,
-            environment: Arc::clone(&self.environment),
+            environment,
             result_sender: self.result_sender.clone(),
             state: Arc::clone(&self.state),
             output_spiller: self.output_spiller.clone(),

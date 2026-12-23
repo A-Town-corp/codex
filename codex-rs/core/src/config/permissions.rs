@@ -23,6 +23,7 @@ use codex_network_proxy::NetworkMode;
 use codex_network_proxy::NetworkProxyConfig;
 #[cfg(test)]
 use codex_network_proxy::NetworkUnixSocketPermission as ProxyNetworkUnixSocketPermission;
+use codex_protocol::config_types::ClientEnvironment;
 use codex_protocol::config_types::WindowsSandboxLevel;
 use codex_protocol::models::BUILT_IN_PERMISSION_PROFILE_DANGER_FULL_ACCESS;
 use codex_protocol::models::BUILT_IN_PERMISSION_PROFILE_READ_ONLY;
@@ -55,19 +56,59 @@ pub(super) fn active_arg0_helper_dir(
     codex_home: &Path,
     path_env: &OsStr,
 ) -> Option<AbsolutePathBuf> {
+    std::env::split_paths(path_env)
+        .find(|path| is_arg0_helper_dir(codex_home, path))
+        .and_then(|path| AbsolutePathBuf::from_absolute_path(path).ok())
+}
+
+/// Points a client's PATH at this process's own apply_patch aliases. The client's aliases
+/// disappear when it exits, and sandboxed commands may only read this process's.
+pub fn use_own_arg0_helper_dir(codex_home: &Path, environment: &mut ClientEnvironment) {
+    replace_arg0_helper_dir(
+        codex_home,
+        environment,
+        std::env::var_os("PATH").and_then(|path| active_arg0_helper_dir(codex_home, &path)),
+    );
+}
+
+fn replace_arg0_helper_dir(
+    codex_home: &Path,
+    environment: &mut ClientEnvironment,
+    own: Option<AbsolutePathBuf>,
+) {
+    let Some(path) = environment.0.iter_mut().find_map(|(name, value)| {
+        let is_path = if cfg!(windows) {
+            name.eq_ignore_ascii_case("PATH")
+        } else {
+            name == "PATH"
+        };
+        is_path.then_some(value)
+    }) else {
+        return;
+    };
+    let entries = std::env::split_paths(path)
+        .filter(|entry| !is_arg0_helper_dir(codex_home, entry))
+        .collect::<Vec<_>>();
+    let entries = own
+        .map(AbsolutePathBuf::into_path_buf)
+        .into_iter()
+        .chain(entries);
+    if let Ok(joined) = std::env::join_paths(entries)
+        && let Ok(joined) = joined.into_string()
+    {
+        *path = joined;
+    }
+}
+
+fn is_arg0_helper_dir(codex_home: &Path, path: &Path) -> bool {
     let arg0_root = codex_home
         .join("tmp")
         .join(format!("arg0-{}", std::env::consts::OS));
     let legacy_root = codex_home.join("tmp").join("arg0");
-    std::env::split_paths(path_env)
-        .find(|path| {
-            (path.parent() == Some(arg0_root.as_path())
-                || path.parent() == Some(legacy_root.as_path()))
-                && path
-                    .file_name()
-                    .is_some_and(|name| name.to_string_lossy().starts_with("codex-arg0"))
-        })
-        .and_then(|path| AbsolutePathBuf::from_absolute_path(path).ok())
+    (path.parent() == Some(arg0_root.as_path()) || path.parent() == Some(legacy_root.as_path()))
+        && path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with("codex-arg0"))
 }
 
 pub(crate) fn default_builtin_permission_profile_name(

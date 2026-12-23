@@ -106,9 +106,16 @@ stop` they stay disconnected until something starts it again.
   describe the terminal that started it. Values that MCP servers take from the environment
   (`env_vars`) and the `command/exec` and `process/spawn` requests still use the daemon's.
 - A thread keeps the environment of the client that loaded it. A second client that joins a
-  loaded thread does not change it; the daemon logs a warning.
+  loaded thread does not change it; the daemon logs a warning. The daemon replaces only the
+  client's `apply_patch` helper directory in `PATH` with its own, which outlives the client.
+- A restart of the daemon does not save environments, because they can hold secrets. An
+  interrupted turn waits up to 10 seconds for its terminal to reconnect and bring the
+  environment back. Without a terminal it continues with the daemon's environment until one
+  resumes the session. A goal that continues by itself between turns does not wait.
 - The administrator daemon stops a thread 10 seconds after the last terminal that opened it
-  closed, also during a turn or while an approval waits. The session can be resumed. Agents
+  closed or lost its connection, also during a turn or while an approval waits. A terminal
+  that reconnects reopens only the session on its screen, so its other running sessions stop
+  too. The session can be resumed. Agents
   belong to the terminals that opened their root session. The exit menu therefore offers no
   "Run in background". The standard daemon keeps such work running, as upstream does.
 - `private_connection = true` under `[mcp_servers.<name>]` gives every thread its own
@@ -118,13 +125,25 @@ stop` they stay disconnected until something starts it again.
 leaves the daemon choice to Codex, and `codex-no-daemon-launcher.exe` always adds
 `--no-daemon`. To roll back, install the second one, or pass `--no-daemon` for one session.
 
-Do not install the first launcher before five concurrent sessions were benchmarked.
+Five concurrent elevated terminals in one project, debug build, one small MCP test server,
+private memory on 2026-12-23:
+
+| | codex processes | MCP workers |
+| --- | --- | --- |
+| `--no-daemon` | 5, 425 MiB | 5, 11 MiB |
+| shared daemon | 6, 310 MiB | 1, 2 MiB |
+
+Real MCP servers are larger, so sharing them saves more, but only servers that support
+protocol 2026-07-28 are shared, and only between sessions with the same working directory
+unless the server sets `cwd`. Before installing the first launcher, measure a release build
+with the real MCP settings.
 
 Build with `cargo build --locked -p codex-cli --bin codex`, then from an elevated
 terminal use `codex app-server daemon start`, `version` and `stop`. `cargo test` runs
 children in a job that blocks detached daemons, so run the built
 `app_server_daemon_windows` test executable directly from `codex-rs/cli` with
 `CARGO_BIN_EXE_codex` set. Run it elevated and non-elevated: each covers one instance.
+Add `--ignored --nocapture` for the memory benchmark.
 Its elevated terminal tests also need `cargo build --locked -p codex-rmcp-client --bin
 test_stdio_server` and `CARGO_BIN_EXE_test_stdio_server`. Run the `daemon_startup` and
 `worktree` test executables the same way when elevated.
@@ -156,3 +175,9 @@ The focused test filter is
 `test(remaining_quota_dock) | test(retained_reply)`. All three tests passed.
 A localhost model fixture opened a real Windows TUI approval for an echo command.
 Choosing **Deny and stop turn** in the dock resolved it in the requesting session.
+
+`elevated_terminals_keep_their_cost_footer_and_dock_approvals` in
+`app_server_daemon_windows` covers the shared daemon with real terminals: the footer shows
+a nonzero estimate, and one terminal's dock accepts while another's declines. Only the dock
+script is a stand-in. Every terminal in that test executable has its own `LOCALAPPDATA`, so
+approvals never reach the operator's dock.

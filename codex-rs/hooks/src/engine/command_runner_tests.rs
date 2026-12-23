@@ -324,7 +324,7 @@ time.sleep(30)
     let (runtime, _result_receiver) = runtime();
 
     // Keep user shell startup files out of the pipe I/O timeout test.
-    let runtime = runtime.reconfigured(if cfg!(windows) {
+    let shell = if cfg!(windows) {
         CommandShell {
             program: "cmd.exe".to_string(),
             args: vec!["/D".to_string(), "/C".to_string()],
@@ -334,7 +334,8 @@ time.sleep(30)
             program: "/bin/sh".to_string(),
             args: vec!["-c".to_string()],
         }
-    });
+    };
+    let runtime = runtime.reconfigured(shell, Arc::clone(&runtime.environment));
 
     let result = timeout(
         Duration::from_secs(10),
@@ -610,10 +611,13 @@ print(os.environ["CODEX_HOOK_CAPTURED_ENV"])
     );
     schedule(&previous, handler, temp.path()).await;
 
-    let reconfigured = previous.reconfigured(CommandShell {
-        program: String::new(),
-        args: Vec::new(),
-    });
+    let reconfigured = previous.reconfigured(
+        CommandShell {
+            program: String::new(),
+            args: Vec::new(),
+        },
+        Arc::clone(&previous.environment),
+    );
     assert!(Arc::ptr_eq(
         &previous.environment,
         &reconfigured.environment

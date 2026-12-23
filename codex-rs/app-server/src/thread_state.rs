@@ -144,6 +144,10 @@ pub(crate) struct ThreadState {
     /// The listener no longer consumes terminal events from this runtime. Unlike Core's
     /// agent status, this stays closed when a detached finalizer completes after shutdown.
     pub(crate) listener_shutdown: bool,
+    /// Daemon recovery loaded this thread before any client could supply its environment.
+    pub(crate) restored_without_client: bool,
+    /// An interrupted turn waits for that client before it continues.
+    pub(crate) recovery_awaits_client: bool,
     last_thread_settings: Option<ThreadSettings>,
     listener_command_tx: Option<mpsc::UnboundedSender<ThreadListenerCommand>>,
     live_thread_projection: LiveThreadProjection,
@@ -167,6 +171,8 @@ impl Default for ThreadState {
             experimental_raw_events: false,
             listener_generation: 0,
             listener_shutdown: false,
+            restored_without_client: false,
+            recovery_awaits_client: false,
             last_thread_settings: None,
             listener_command_tx: None,
             live_thread_projection: LiveThreadProjection::all_items(),

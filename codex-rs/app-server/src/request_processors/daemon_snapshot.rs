@@ -37,6 +37,13 @@ impl ThreadRequestProcessor {
                     continue;
                 }
                 snapshot.loaded.insert(thread_id.to_string());
+                let client_environment = thread
+                    .config()
+                    .await
+                    .permissions
+                    .shell_environment_policy
+                    .client_environment
+                    .is_some();
                 if let Some((turn_id, options, environment)) = interrupted {
                     snapshot.interrupted.insert(
                         thread_id.to_string(),
@@ -47,6 +54,7 @@ impl ThreadRequestProcessor {
                             service_tier: options.service_tier,
                             cyber_access_program: options.cyber_access_program,
                             local_environment: Some((&environment).into()),
+                            client_environment,
                         },
                     );
                 }

@@ -194,6 +194,12 @@ fn native_runtime_workspace_roots(
     Ok(resolve_runtime_workspace_roots(roots))
 }
 
+/// Longer than the 8 seconds that a terminal waits at most between two connection attempts.
+/// Without a terminal, the turn continues with the server's environment.
+const RECOVERY_CLIENT_LIMIT: Duration = Duration::from_secs(10);
+
+const CLIENT_ENVIRONMENT_MISMATCH: &str = "clientEnvironment differs from the active one";
+
 fn collect_resume_override_mismatches(
     request: &ThreadResumeParams,
     config_snapshot: &ThreadConfigSnapshot,
@@ -206,7 +212,7 @@ fn collect_resume_override_mismatches(
     if request.client_environment.is_some()
         && request.client_environment.as_ref() != active_client_environment
     {
-        mismatch_details.push("clientEnvironment differs from the active one".to_string());
+        mismatch_details.push(CLIENT_ENVIRONMENT_MISMATCH.to_string());
     }
 
     if let Some(requested_model) = request.model.as_deref()
@@ -663,12 +669,13 @@ impl ThreadRequestProcessor {
     pub(crate) async fn thread_start(
         &self,
         request_id: ConnectionRequestId,
-        params: ThreadStartParams,
+        mut params: ThreadStartParams,
         app_server_client_name: Option<String>,
         app_server_client_version: Option<String>,
         client_mcp_extensions: ClientMcpExtensions,
         request_context: RequestContext,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
+        self.normalize_client_environment(&mut params.client_environment);
         self.thread_start_inner(
             request_id,
             params,
@@ -694,11 +701,12 @@ impl ThreadRequestProcessor {
     pub(crate) async fn thread_resume(
         &self,
         target: ThreadResumeTarget,
-        params: ThreadResumeParams,
+        mut params: ThreadResumeParams,
         app_server_client_name: Option<String>,
         app_server_client_version: Option<String>,
         client_mcp_extensions: ClientMcpExtensions,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
+        self.normalize_client_environment(&mut params.client_environment);
         let mut retry = ResumeRetryState::default();
         // Keep the resume future off the request handler's stack.
         while Box::pin(self.thread_resume_inner(
@@ -718,11 +726,12 @@ impl ThreadRequestProcessor {
     pub(crate) async fn thread_fork(
         &self,
         request_id: ConnectionRequestId,
-        params: ThreadForkParams,
+        mut params: ThreadForkParams,
         app_server_client_name: Option<String>,
         app_server_client_version: Option<String>,
         client_mcp_extensions: ClientMcpExtensions,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
+        self.normalize_client_environment(&mut params.client_environment);
         // Keep the large fork future out of the shared request dispatcher's stack frame.
         Box::pin(self.thread_fork_inner(
             request_id,
@@ -4194,6 +4203,71 @@ impl ThreadRequestProcessor {
             .await;
     }
 
+    fn normalize_client_environment(&self, environment: &mut Option<ClientEnvironment>) {
+        if let Some(environment) = environment {
+            codex_core::config::use_own_arg0_helper_dir(&self.config.codex_home, environment);
+        }
+    }
+
+    /// Waits until the client of a restored thread brings its environment back, at most
+    /// `RECOVERY_CLIENT_LIMIT`. Returns false if the thread was unloaded meanwhile.
+    pub(crate) async fn wait_for_recovery_client(&self, thread_id: &str) -> bool {
+        let Ok(thread_id) = ThreadId::from_string(thread_id) else {
+            return false;
+        };
+        let deadline = Instant::now() + RECOVERY_CLIENT_LIMIT;
+        loop {
+            let Ok(thread) = self.thread_manager.get_thread(thread_id).await else {
+                return false;
+            };
+            let returned = thread
+                .config()
+                .await
+                .permissions
+                .shell_environment_policy
+                .client_environment
+                .is_some();
+            if returned || Instant::now() >= deadline {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// A daemon restart cannot save the environment of a thread, because it may hold secrets.
+    /// The first client that takes over a restored thread brings it back, for the agents that
+    /// the thread started meanwhile too. Returns whether the thread now uses it.
+    async fn restore_client_environment(
+        &self,
+        thread_id: ThreadId,
+        environment: &ClientEnvironment,
+    ) -> bool {
+        let state = self.thread_state_manager.thread_state(thread_id).await;
+        if !state.lock().await.restored_without_client {
+            return false;
+        }
+        let subtree = match self
+            .thread_manager
+            .list_agent_subtree_thread_ids(thread_id)
+            .await
+        {
+            Ok(subtree) => subtree,
+            Err(err) => {
+                warn!("agents of restored thread {thread_id} keep the server environment: {err}");
+                vec![thread_id]
+            }
+        };
+        let mut restored = false;
+        for id in subtree {
+            // Descendants may already be unloaded. They get an environment when they load again.
+            if let Ok(thread) = self.thread_manager.get_thread(id).await {
+                let adopted = thread.adopt_client_environment(environment.clone()).await;
+                restored |= adopted && id == thread_id;
+            }
+        }
+        restored
+    }
+
     pub(crate) fn limit_unattended_work(&self, limit: Duration) {
         self.thread_state_manager.limit_unattended_work(limit);
     }
@@ -4299,7 +4373,13 @@ impl ThreadRequestProcessor {
                 let thread_id = ThreadId::from_string(&params.thread_id)
                     .map_err(|err| invalid_request(format!("invalid thread id: {err}")))?;
                 // Recheck under the same permit as client resume, including after config loading.
-                if self.thread_manager.get_thread(thread_id).await.is_ok() {
+                if let Ok(thread) = self.thread_manager.get_thread(thread_id).await {
+                    let state = self.thread_state_manager.thread_state(thread_id).await;
+                    if std::mem::take(&mut state.lock().await.recovery_awaits_client) {
+                        thread
+                            .emit_thread_idle_lifecycle_if_idle(ThreadIdleCause::Completed)
+                            .await;
+                    }
                     if let Some(saved) = saved {
                         self.continue_daemon_turn(&params.thread_id, saved.clone())
                             .await;
@@ -4711,15 +4791,26 @@ impl ThreadRequestProcessor {
                     self.thread_watch_manager
                         .upsert_thread(&thread_id.to_string())
                         .await;
-                    // Invoke idle work before arming subscriber-based unloading.
-                    codex_thread
-                        .emit_thread_idle_lifecycle_if_idle(ThreadIdleCause::Completed)
-                        .await;
-                    if let ThreadResumeTarget::DaemonRecovery(Some(saved)) = target {
-                        self.continue_daemon_turn(&thread_id.to_string(), saved.clone())
-                            .await;
-                    }
                     let state = self.thread_state_manager.thread_state(thread_id).await;
+                    let awaits_client = matches!(
+                        target,
+                        ThreadResumeTarget::DaemonRecovery(Some(saved)) if saved.client_environment
+                    );
+                    {
+                        let mut state = state.lock().await;
+                        state.restored_without_client = true;
+                        state.recovery_awaits_client = awaits_client;
+                    }
+                    if !awaits_client {
+                        // Invoke idle work before arming subscriber-based unloading.
+                        codex_thread
+                            .emit_thread_idle_lifecycle_if_idle(ThreadIdleCause::Completed)
+                            .await;
+                        if let ThreadResumeTarget::DaemonRecovery(Some(saved)) = target {
+                            self.continue_daemon_turn(&thread_id.to_string(), saved.clone())
+                                .await;
+                        }
+                    }
                     self.ensure_listener_task_running(thread_id, Arc::clone(&codex_thread), state)
                         .await?;
                     return Ok(ControlFlow::Break(()));
@@ -5075,7 +5166,7 @@ impl ThreadRequestProcessor {
             {
                 return Ok(RunningThreadResumeResult::NeedsExclusive);
             }
-            let mismatch_details = collect_resume_override_mismatches(
+            let mut mismatch_details = collect_resume_override_mismatches(
                 params,
                 &config_snapshot,
                 selected_service_tier.as_deref(),
@@ -5099,6 +5190,13 @@ impl ThreadRequestProcessor {
                     .await;
                 let is_running =
                     matches!(existing_thread.agent_status().await, AgentStatus::Running);
+                let recovery_awaits_client = self
+                    .thread_state_manager
+                    .thread_state(existing_thread_id)
+                    .await
+                    .lock()
+                    .await
+                    .recovery_awaits_client;
 
                 // Parent-owned V2 children must not be rebuilt from public resume overrides.
                 // A recovery turn can already own the core slot before either status changes.
@@ -5108,6 +5206,7 @@ impl ThreadRequestProcessor {
                 ) && !has_subscribers
                     && matches!(loaded_status, ThreadStatus::Idle)
                     && !is_running
+                    && !recovery_awaits_client
                     && !existing_thread.has_active_turn().await
                 {
                     // A loaded idle thread is only a cache entry. Shut it down
@@ -5130,13 +5229,23 @@ impl ThreadRequestProcessor {
                     }
                 }
 
+                if let Some(environment) = &params.client_environment
+                    && self
+                        .restore_client_environment(existing_thread_id, environment)
+                        .await
+                {
+                    mismatch_details.retain(|detail| detail != CLIENT_ENVIRONMENT_MISMATCH);
+                }
+
                 // Preserve rejoin semantics when another client can still observe
                 // the loaded thread or shutdown did not complete.
-                tracing::warn!(
-                    "thread/resume overrides ignored for loaded thread {}: {}",
-                    existing_thread_id,
-                    mismatch_details.join("; ")
-                );
+                if !mismatch_details.is_empty() {
+                    tracing::warn!(
+                        "thread/resume overrides ignored for loaded thread {}: {}",
+                        existing_thread_id,
+                        mismatch_details.join("; ")
+                    );
+                }
             }
             permit.finish_probe();
             self.config_manager

@@ -726,6 +726,7 @@ async fn rpc_updates_durable_preference_but_ephemeral_does_not() -> Result<()> {
 
 #[tokio::test]
 async fn managed_rpc_persists_unless_daemon_lock_is_busy() -> Result<()> {
+    use super::daemon_update_recovery::DaemonState;
     use super::daemon_update_recovery::connect_daemon_client;
     use super::daemon_update_recovery::request;
     use super::daemon_update_recovery::spawn_server;
@@ -735,6 +736,7 @@ async fn managed_rpc_persists_unless_daemon_lock_is_busy() -> Result<()> {
     let mut backend = BlockingRemoteControlBackend::start(home.path()).await?;
     let socket = home.path().join("control/server.sock");
     let settings_file = home.path().join("app-server-daemon/settings.json");
+    let state = DaemonState::prepare(home.path()).await?;
     let _server = spawn_server(home.path(), &socket)?;
     let mut client = connect_daemon_client(
         &socket,
@@ -744,6 +746,20 @@ async fn managed_rpc_persists_unless_daemon_lock_is_busy() -> Result<()> {
         },
     )
     .await?;
+    if state.is_administrator_only() {
+        // Remote devices must never reach an administrator daemon.
+        let error = request(
+            &mut client,
+            /*id*/ 2,
+            "remoteControl/enable",
+            json!(null),
+        )
+        .await
+        .expect_err("an administrator daemon refuses remote control");
+        assert!(error.to_string().contains("remote control is disabled"));
+        assert!(!settings_file.exists());
+        return Ok(());
+    }
     let enable = request(
         &mut client,
         /*id*/ 2,

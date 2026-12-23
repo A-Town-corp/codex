@@ -12,6 +12,7 @@ use crate::session::Session;
 use codex_config::CloudConfigBundleBindingStatus;
 use codex_config::McpServerAuth;
 use codex_features::Feature;
+use codex_protocol::config_types::ClientEnvironment;
 use tracing::warn;
 
 enum McpPrewarmTiming {
@@ -36,6 +37,32 @@ impl Session {
         }
         self.services.mcp_runtime.quiesce_ema().await;
         self.schedule_mcp_prewarm();
+    }
+
+    /// Gives a session that was restored without its client the environment of the client that
+    /// takes it over. Returns false, and changes nothing, if a client already supplied one.
+    /// A step that already captured its environment keeps the previous one.
+    pub(crate) async fn adopt_client_environment(&self, environment: ClientEnvironment) -> bool {
+        let config = {
+            let mut state = self.state.lock().await;
+            let configuration = &mut state.session_configuration;
+            let policy = &mut configuration.shell_environment_policy;
+            if policy.client_environment.is_some() {
+                return false;
+            }
+            policy.client_environment = Some(environment.clone());
+            Arc::make_mut(&mut configuration.original_config_do_not_use)
+                .permissions
+                .shell_environment_policy
+                .client_environment = Some(environment);
+            let defaults = configuration.inferred_environment_config();
+            let environments = &self.services.turn_environments;
+            environments.set_configured_thread_defaults(defaults.clone());
+            environments.set_active_thread_defaults(defaults);
+            Arc::clone(&configuration.original_config_do_not_use)
+        };
+        self.refresh_hooks(config).await;
+        true
     }
 
     /// Publishes managed Guardian requirements without validating or restarting MCP.
